@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""lean-harness gate (pre-commit): allow a commit only when the full pytest suite ran to the end
+and every test that fails in the working tree also fails at HEAD. Anything that is not a finished
+run blocks. Extra pytest arguments: `git config lean-harness.pytest-args "-n 4"`; when unset,
+`-n 4` is used if uv.lock lists pytest-xdist."""
+import fcntl, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+
+def git(*a, cwd=None):
+    return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True).stdout.strip()
+
+top = git("rev-parse", "--show-toplevel")
+common = os.path.join(top, git("rev-parse", "--git-common-dir", cwd=top))
+env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "VIRTUAL_ENV"}
+env["TZ"] = "UTC"
+t0 = time.monotonic()
+configured = subprocess.run(["git", "config", "--get", "lean-harness.pytest-args"], cwd=top,
+                            capture_output=True, text=True)
+if configured.returncode == 0:
+    extra = shlex.split(configured.stdout)
+else:
+    lock = os.path.join(top, "uv.lock")
+    xdist = os.path.exists(lock) and 'name = "pytest-xdist"' in open(lock).read()
+    extra = ["-n", "4"] if xdist else []
+
+def log(**kw):  # one line per step, so a decision can be traced afterwards
+    with open(os.path.join(common, "lean-harness.log"), "a") as f:
+        f.write(json.dumps({"pid": os.getpid(), "t": round(time.monotonic() - t0), **kw}) + "\n")
+
+def run(cwd, args, step):
+    """pytest exit 0 = all passed, 1 = ran to the end with failures. Anything else (2 interrupted,
+    e.g. a collection error; 3 internal error; 4 usage; 5 nothing collected) means the suite did
+    not run, so its absence of failures proves nothing."""
+    e = dict(env, UV_PROJECT_ENVIRONMENT=os.path.join(cwd, ".venv"))
+    p = subprocess.run(["uv", "run", "--frozen", "pytest", "-q", "-p", "no:cacheprovider", "-rfE",
+                        "--no-header", *args], cwd=cwd, env=e, capture_output=True, text=True)
+    ids = set(re.findall(r"^(?:FAILED|ERROR) (\S+?)(?: - |$)", p.stdout, re.M))
+    log(step=step, rc=p.returncode, failing=len(ids))
+    return p.returncode, ids, (p.stdout + p.stderr)[-600:]
+
+def block(why):
+    log(decision="block", why=why.splitlines()[0])
+    print(f"[pre-commit] BLOCKED: {why}\nFix it, then commit again. Do not bypass with --no-verify.",
+          file=sys.stderr)
+    sys.exit(1)
+
+def allow(why):
+    log(decision="allow", why=why)
+    print(f"[pre-commit] {why} ({time.monotonic() - t0:.0f}s).", file=sys.stderr)
+    sys.exit(0)
+
+# Sessions sharing this checkout share its .venv and tree: run one suite at a time.
+with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("[pre-commit] another commit's test run is in progress; waiting for it...",
+              file=sys.stderr, flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    print("[pre-commit] running the full test suite on the working tree (a few minutes)...",
+          file=sys.stderr, flush=True)
+    rc, first, tail = run(top, extra, "full")
+    if rc not in (0, 1):
+        print("[pre-commit] the suite did not finish; retrying once...", file=sys.stderr, flush=True)
+        rc, first, tail = run(top, extra, "full-retry")
+    if rc not in (0, 1):
+        block(f"the test suite did not run to the end (pytest exit {rc}), so nothing was checked:\n{tail}")
+    if rc == 0:
+        allow("full suite passed")
+    if not first:
+        block(f"pytest reported failures but none could be read:\n{tail}")
+    rc, again, tail = run(top, sorted(first), "rerun")  # drop flaky ones
+    if rc not in (0, 1):
+        block(f"re-running the failing tests did not finish (pytest exit {rc}):\n{tail}")
+    if not again:
+        allow(f"{len(first)} failure(s) passed on re-run (flaky)")
+    tmp = tempfile.mkdtemp(prefix="lean-harness-head-")
+    head = os.path.join(tmp, "head")
+    try:
+        if subprocess.run(["git", "worktree", "add", "-q", "--detach", head, "HEAD"], cwd=top,
+                          env=env, capture_output=True).returncode != 0:
+            block("could not check out HEAD to compare against")
+        exists = sorted(i for i in again if os.path.exists(os.path.join(head, i.split("::")[0])))
+        at_head = set()
+        if exists:
+            rc, at_head, tail = run(head, exists, "head")
+            if rc not in (0, 1):
+                block(f"running the failing tests at HEAD did not finish (pytest exit {rc}):\n{tail}")
+    finally:
+        subprocess.run(["git", "worktree", "remove", "--force", head], cwd=top, env=env,
+                       capture_output=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+    blocked = again - at_head
+    if not blocked:
+        allow("only tests that also fail at HEAD failed; allowing")
+    block(f"{len(blocked)} test(s) pass at HEAD but fail in the working tree (the whole working "
+          "tree, including other uncommitted changes):\n" + "\n".join(f"  {i}" for i in sorted(blocked)[:40]))

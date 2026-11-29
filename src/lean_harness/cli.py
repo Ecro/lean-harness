@@ -1,0 +1,101 @@
+"""`lean-harness init` installs the rules block and the pre-commit gate; `remove` takes them out."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from importlib.resources import files
+from pathlib import Path
+
+BEGIN, END = "<!-- lean-harness:begin", "<!-- lean-harness:end -->"
+BLOCK_RE = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?", re.DOTALL)
+GATE_MARK = "lean-harness gate"
+INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")  # Claude Code reads the first, Codex the second
+
+
+def _git(repo: Path, *args: str) -> str:
+    p = subprocess.run(["git", *args], check=False, cwd=repo, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise SystemExit(f"lean-harness: git {' '.join(args)} failed: {p.stderr.strip()}")
+    return p.stdout.strip()
+
+
+def _hook_path(repo: Path) -> Path:
+    """Honours core.hooksPath, so the gate lands where git will actually run it."""
+    return (repo / _git(repo, "rev-parse", "--git-path", "hooks")).resolve() / "pre-commit"
+
+
+def init(repo: Path) -> list[str]:
+    top = Path(_git(repo, "rev-parse", "--show-toplevel"))
+    if not (top / "uv.lock").is_file():
+        # The gate compares against HEAD in a fresh checkout with its own `uv run` environment;
+        # without uv that environment could import the working tree and hide a regression.
+        raise SystemExit("lean-harness: needs a uv project (uv.lock) whose tests run with pytest.")
+    hook = _hook_path(top)
+    if hook.exists() and GATE_MARK not in hook.read_text("utf-8", errors="replace"):
+        raise SystemExit(
+            f"lean-harness: {hook} already exists and is not ours; merge it by hand or remove it."
+        )
+    done = []
+    block = files("lean_harness").joinpath("block.md").read_text("utf-8")
+    for name in INSTRUCTION_FILES:
+        path = top / name
+        old = path.read_text("utf-8") if path.exists() else ""
+        if BLOCK_RE.search(old):
+            new = BLOCK_RE.sub(lambda _: block, old, count=1)
+        else:
+            new = (old.rstrip() + "\n\n" if old.strip() else "") + block
+        if new != old:
+            path.write_text(new, encoding="utf-8")
+            done.append(f"{'updated' if old else 'created'} {name}")
+    gate = files("lean_harness").joinpath("pre-commit").read_text("utf-8")
+    if not hook.exists() or hook.read_text("utf-8") != gate:
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text(gate, encoding="utf-8")
+        hook.chmod(0o755)
+        done.append(f"installed {hook}")
+    return done
+
+
+def remove(repo: Path) -> list[str]:
+    top = Path(_git(repo, "rev-parse", "--show-toplevel"))
+    done = []
+    for name in INSTRUCTION_FILES:
+        path = top / name
+        if not path.exists():
+            continue
+        old = path.read_text("utf-8")
+        new = BLOCK_RE.sub("", old).rstrip()
+        if new == old.rstrip():
+            continue
+        if new:
+            path.write_text(new + "\n", encoding="utf-8")
+        else:
+            path.unlink()
+        done.append(f"removed the block from {name}")
+    hook = _hook_path(top)
+    if hook.exists() and GATE_MARK in hook.read_text("utf-8", errors="replace"):
+        hook.unlink()
+        done.append(f"removed {hook}")
+    return done
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="lean-harness", description=__doc__)
+    ap.add_argument("command", choices=["init", "remove"])
+    ap.add_argument("--dir", type=Path, default=Path.cwd(), help="repository (default: cwd)")
+    args = ap.parse_args(argv)
+    done = (init if args.command == "init" else remove)(args.dir)
+    print("\n".join(done) if done else "nothing to change", file=sys.stderr)
+    if args.command == "init":
+        print(
+            "The hook lives in .git, so run `lean-harness init` again after a fresh clone.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,7 @@
+# How harness-eval measures this repository exactly as shipped (`git = "<url>@<ref>"` arms read
+# this file): the rules block goes into CLAUDE.md and AGENTS.md, the gate into .git/hooks.
+# No prompt text is added; the rules reach the agent only through the instruction files.
+[files]
+"CLAUDE.md" = "src/lean_harness/block.md"
+"AGENTS.md" = "src/lean_harness/block.md"
+".git/hooks/pre-commit" = "src/lean_harness/pre-commit"

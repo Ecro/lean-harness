@@ -1,0 +1,75 @@
+"""init and remove: idempotent, keep the project's own text, never overwrite someone else's hook."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from lean_harness import cli
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "uv.lock").write_text("version = 1\n")
+    return tmp_path
+
+
+def test_init_creates_both_files_and_the_gate(repo: Path) -> None:
+    cli.init(repo)
+    for name in cli.INSTRUCTION_FILES:
+        text = (repo / name).read_text()
+        assert text.startswith(cli.BEGIN) and text.rstrip().endswith(cli.END)
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    assert cli.GATE_MARK in hook.read_text() and hook.stat().st_mode & 0o111
+
+
+def test_init_twice_changes_nothing_and_keeps_project_text(repo: Path) -> None:
+    (repo / "CLAUDE.md").write_text("# Project\n\nOur rules.\n")
+    cli.init(repo)
+    first = (repo / "CLAUDE.md").read_text()
+    assert first.startswith("# Project\n\nOur rules.\n\n" + cli.BEGIN)
+    assert cli.init(repo) == []
+    assert (repo / "CLAUDE.md").read_text() == first
+
+
+def test_init_replaces_an_old_block_in_place(repo: Path) -> None:
+    (repo / "CLAUDE.md").write_text(f"top\n\n{cli.BEGIN} old -->\nstale\n{cli.END}\n\nbottom\n")
+    cli.init(repo)
+    text = (repo / "CLAUDE.md").read_text()
+    assert "stale" not in text and text.startswith("top\n\n") and text.endswith("\nbottom\n")
+    assert text.count(cli.BEGIN) == 1
+
+
+def test_remove_restores_the_project(repo: Path) -> None:
+    (repo / "CLAUDE.md").write_text("# Project\n")
+    cli.init(repo)
+    cli.remove(repo)
+    assert (repo / "CLAUDE.md").read_text() == "# Project\n"
+    assert not (repo / "AGENTS.md").exists()
+    assert not (repo / ".git" / "hooks" / "pre-commit").exists()
+
+
+def test_a_foreign_hook_is_never_overwritten(repo: Path) -> None:
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nmake lint\n")
+    with pytest.raises(SystemExit, match="not ours"):
+        cli.init(repo)
+    assert hook.read_text() == "#!/bin/sh\nmake lint\n"
+    assert not (repo / "CLAUDE.md").exists()
+    cli.remove(repo)
+    assert hook.exists()
+
+
+def test_hooks_path_is_honoured(repo: Path) -> None:
+    subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=repo, check=True)
+    cli.init(repo)
+    assert cli.GATE_MARK in (repo / ".githooks" / "pre-commit").read_text()
+
+
+def test_a_project_without_uv_is_refused(repo: Path) -> None:
+    (repo / "uv.lock").unlink()
+    with pytest.raises(SystemExit, match="uv project"):
+        cli.init(repo)

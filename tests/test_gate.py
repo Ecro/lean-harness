@@ -1,0 +1,115 @@
+"""The pre-commit gate, driven by a fake `uv` that plays back pytest outcomes."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+HOOK = Path(__file__).resolve().parents[1] / "src" / "lean_harness" / "pre-commit"
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"]
+FAKE_UV = """#!{python}
+import json, os, sys
+plan = json.load(open(os.environ["FAKE_PLAN"]))
+n = int(open(os.environ["FAKE_COUNT"]).read() or 0)
+open(os.environ["FAKE_COUNT"], "w").write(str(n + 1))
+step = plan[n]
+open(os.environ["FAKE_ARGS"], "a").write(" ".join(sys.argv[1:]) + "\\n")
+sys.stdout.write(step["out"])
+sys.exit(step["rc"])
+"""
+FAIL = "FAILED tests/test_a.py::test_x - assert 1 == 2\n"
+
+
+def _commit(
+    tmp_path: Path, plan: list[dict[str, object]], uv_lock: str = "", args: str | None = None
+) -> tuple[int, str, list[dict]]:
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_a.py").write_text("def test_x():\n    pass\n")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run([*GIT, "add", "."], cwd=repo, check=True)
+    subprocess.run([*GIT, "commit", "-q", "-m", "base"], cwd=repo, check=True)
+    (repo / "uv.lock").write_text(uv_lock)
+    if args is not None:
+        subprocess.run(["git", "config", "lean-harness.pytest-args", args], cwd=repo, check=True)
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.write_text(HOOK.read_text())
+    hook.chmod(0o755)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "uv").write_text(FAKE_UV.format(python=sys.executable))
+    (bin_dir / "uv").chmod(0o755)
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    (tmp_path / "count").write_text("0")
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "FAKE_PLAN": str(tmp_path / "plan.json"),
+        "FAKE_COUNT": str(tmp_path / "count"),
+        "FAKE_ARGS": str(tmp_path / "args"),
+    }
+    (repo / "b.txt").write_text("change\n")
+    subprocess.run([*GIT, "add", "b.txt"], cwd=repo, check=True)
+    p = subprocess.run(
+        [*GIT, "commit", "-q", "-m", "change"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    steps = [json.loads(x) for x in (repo / ".git" / "lean-harness.log").read_text().splitlines()]
+    assert int((tmp_path / "count").read_text()) == len(plan), "every planned run was used"
+    return p.returncode, p.stderr, steps
+
+
+def step(rc: int, out: str = "") -> dict[str, object]:
+    return {"rc": rc, "out": out}
+
+
+@pytest.mark.parametrize(
+    ("plan", "allowed"),
+    [
+        ([step(0, "....\n")], True),
+        # Replay R4 rep 1: the hook allowed a commit that broke 5 tests after 22 s, for a suite
+        # that takes ~10 min, so the full run did not finish. The old hook read an interrupted run
+        # (exit 2 with ERROR lines) as a list of failures and let a passing re-run of those allow
+        # the commit. A run that did not finish must block.
+        (
+            [step(2, "ERROR tests/test_a.py - ImportError\n"), step(2, "ERROR tests/test_a.py\n")],
+            False,
+        ),
+        ([step(3, "INTERNALERROR\n"), step(0, "....\n")], True),  # one retry, then a full pass
+        ([step(1, FAIL), step(4, "ERROR: file or directory not found\n")], False),
+        ([step(1, FAIL), step(0, ".\n")], True),  # flaky
+        ([step(1, FAIL), step(1, FAIL), step(0, ".\n")], False),  # passes at HEAD: a regression
+        ([step(1, FAIL), step(1, FAIL), step(1, FAIL)], True),  # already failing at HEAD
+        ([step(1, FAIL), step(1, FAIL), step(2, "ERROR tests/test_a.py\n")], False),
+        ([step(1, "1 failed\n")], False),  # failures that cannot be read
+    ],
+)
+def test_gate(tmp_path: Path, plan: list[dict[str, object]], allowed: bool) -> None:
+    rc, err, steps = _commit(tmp_path, plan)
+    assert (rc == 0) is allowed, err
+    assert steps[-1]["decision"] == ("allow" if allowed else "block")
+
+
+@pytest.mark.parametrize(
+    ("uv_lock", "config", "expect"),
+    [
+        ("", None, ""),
+        ("", "-m 'not slow'", "-m not slow"),
+        ('[[package]]\nname = "pytest-xdist"\n', None, "-n 4"),
+        ('[[package]]\nname = "pytest-xdist"\n', "-x -p no:randomly", "-x -p no:randomly"),
+    ],
+)
+def test_pytest_args(tmp_path: Path, uv_lock: str, config: str | None, expect: str) -> None:
+    rc, err, _ = _commit(tmp_path, [step(0, ".\n")], uv_lock, config)
+    assert rc == 0, err
+    full = (tmp_path / "args").read_text().splitlines()[0]
+    assert full.endswith("--no-header" + (" " + expect if expect else ""))
