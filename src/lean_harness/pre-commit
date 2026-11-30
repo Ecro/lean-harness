@@ -86,16 +86,34 @@ def allow(why):
     print(f"[pre-commit] {why} ({time.monotonic() - t0:.0f}s).", file=sys.stderr)
     sys.exit(0)
 
+SPEC_REF = re.compile(r"[\w./-]+\.py(?:::[\w\[\]-]+)+")
+
+def defines(text, ref):
+    name = re.sub(r"\[.*", "", ref.split("::")[-1])
+    return text is not None and re.search(rf"^\s*(?:async\s+)?def {re.escape(name)}\(", text, re.M)
+
 def missing_spec_tests():
-    """`path.py::name` (or `path.py::Class::name[param]`) in specs/*.md must name a real test."""
+    """`path.py::name` (or `path.py::Class::name[param]`) in specs/*.md must name a real test.
+    Only what this commit breaks counts: a reference on a spec line it adds, or one whose test
+    existed at HEAD. A reference that was already stale before is left to the project."""
+    if not os.path.isdir(os.path.join(top, "specs")):
+        return []
+    added = set(SPEC_REF.findall("\n".join(
+        line for line in git("diff", "--cached", "-U0", "HEAD", "--", "specs", cwd=top).splitlines()
+        if line.startswith("+") and not line.startswith("+++"))))
+    head = {}
+    def at_head(path):
+        if path not in head:
+            p = subprocess.run(["git", "show", f"HEAD:{path}"], cwd=top, capture_output=True, text=True)
+            head[path] = p.stdout if p.returncode == 0 else None
+        return head[path]
     missing = []
-    for spec in sorted(Path(top, "specs").rglob("*.md")) if os.path.isdir(os.path.join(top, "specs")) else []:
-        for ref in re.findall(r"[\w./-]+\.py(?:::[\w\[\]-]+)+", spec.read_text("utf-8", "replace")):
-            path, *names = ref.split("::")
-            name = re.sub(r"\[.*", "", names[-1])
-            file = Path(top, path)
-            if not file.is_file() or not re.search(rf"^\s*(?:async\s+)?def {re.escape(name)}\(",
-                                                   file.read_text("utf-8", "replace"), re.M):
+    for spec in sorted(Path(top, "specs").rglob("*.md")):
+        for ref in SPEC_REF.findall(spec.read_text("utf-8", "replace")):
+            file = Path(top, ref.split("::")[0])
+            if file.is_file() and defines(file.read_text("utf-8", "replace"), ref):
+                continue
+            if ref in added or defines(at_head(ref.split("::")[0]), ref):
                 missing.append(f"  {spec.relative_to(top)}: {ref}")
     return missing
 
