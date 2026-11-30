@@ -22,8 +22,16 @@ def test_init_creates_both_files_and_the_gate(repo: Path) -> None:
     for name in cli.INSTRUCTION_FILES:
         text = (repo / name).read_text()
         assert text.startswith(cli.BEGIN) and text.rstrip().endswith(cli.END)
-    hook = repo / ".git" / "hooks" / "pre-commit"
-    assert cli.GATE_MARK in hook.read_text() and hook.stat().st_mode & 0o111
+    for name in cli.HOOKS:
+        hook = repo / ".git" / "hooks" / name
+        assert cli.GATE_MARK in hook.read_text() and hook.stat().st_mode & 0o111
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=repo, capture_output=True, text=True, check=False
+        ).stdout.strip()
+
+    assert git("config", "lean-harness.branch") == git("symbolic-ref", "--short", "HEAD") != ""
 
 
 def test_init_twice_changes_nothing_and_keeps_project_text(repo: Path) -> None:
@@ -49,7 +57,11 @@ def test_remove_restores_the_project(repo: Path) -> None:
     cli.remove(repo)
     assert (repo / "CLAUDE.md").read_text() == "# Project\n"
     assert not (repo / "AGENTS.md").exists()
-    assert not (repo / ".git" / "hooks" / "pre-commit").exists()
+    assert not any((repo / ".git" / "hooks" / name).exists() for name in cli.HOOKS)
+    assert (
+        subprocess.run(["git", "config", "lean-harness.branch"], cwd=repo, check=False).returncode
+        != 0
+    )
 
 
 def test_a_foreign_hook_is_never_overwritten(repo: Path) -> None:

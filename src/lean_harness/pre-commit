@@ -1,15 +1,50 @@
 #!/usr/bin/env python3
-"""lean-harness gate (pre-commit): allow a commit only when the full pytest suite ran to the end
-and every test that fails in the working tree also fails at HEAD. Anything that is not a finished
-run blocks. Extra pytest arguments: `git config lean-harness.pytest-args "-n 4"`; when unset,
-`-n 4` is used if uv.lock lists pytest-xdist."""
+"""lean-harness gate. Installed as three git hooks:
+- pre-commit and pre-merge-commit: allow a commit only when the full pytest suite ran to the end
+  and every test that fails in the working tree also fails at HEAD, and every test that
+  specs/*.md names exists. Anything that is not a finished run blocks. The tree of an allowed
+  commit is recorded as tested.
+- reference-transaction: the protected branch (`git config lean-harness.branch`, else main and
+  master) only moves to a tested tree, back to one of its ancestors, or to a commit that came
+  from a remote. A fast-forward of an untested tip (rebased, or committed with --no-verify) is
+  refused, so a branch reaches main only through a commit or merge the gate ran on.
+Extra pytest arguments: `git config lean-harness.pytest-args "-n 4"`; when unset, `-n 4` is used
+if uv.lock lists pytest-xdist."""
 import fcntl, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
 
 def git(*a, cwd=None):
     return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True).stdout.strip()
 
 top = git("rev-parse", "--show-toplevel")
 common = os.path.join(top, git("rev-parse", "--git-common-dir", cwd=top))
+TESTED = os.path.join(common, "lean-harness-tested")
+ZERO = re.compile(r"^0+$")
+
+if os.path.basename(sys.argv[0]) == "reference-transaction":
+    if sys.argv[1:2] != ["prepared"]:
+        sys.exit(0)
+    named = git("config", "--get", "lean-harness.branch", cwd=top)
+    protected = {f"refs/heads/{named}"} if named else {"refs/heads/main", "refs/heads/master"}
+    tested = set(open(TESTED).read().split()) if os.path.exists(TESTED) else set()
+    for line in sys.stdin:
+        old, new, ref = (line.split() + ["", "", ""])[:3]
+        if ref not in protected or ZERO.match(new) or ZERO.match(old):
+            continue
+        if git("rev-parse", "--verify", "-q", new + "^{tree}", cwd=top) in tested:
+            continue
+        if subprocess.run(["git", "merge-base", "--is-ancestor", new, old], cwd=top).returncode == 0:
+            continue  # moving back to a commit the branch already had
+        if git("for-each-ref", "--count=1", "--contains", new, "refs/remotes", cwd=top):
+            continue  # came from a remote, which ran its own checks
+        print(f"[lean-harness] BLOCKED: {ref} would move to {new[:12]}, whose tree the test gate "
+              "has not run on (a rebased branch, or a commit made with --no-verify).\n"
+              "If the branch's changes are now staged, run `git commit` so the gate tests them. "
+              "To land a branch, run `git merge <branch>` (not a rebase) on this branch.",
+              file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+
 env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "VIRTUAL_ENV"}
 env["TZ"] = "UTC"
 t0 = time.monotonic()
@@ -45,8 +80,29 @@ def block(why):
 
 def allow(why):
     log(decision="allow", why=why)
+    with open(TESTED, "a") as f:  # the index git is about to commit (GIT_INDEX_FILE kept)
+        f.write(subprocess.run(["git", "write-tree"], cwd=top, capture_output=True,
+                               text=True).stdout.strip() + "\n")
     print(f"[pre-commit] {why} ({time.monotonic() - t0:.0f}s).", file=sys.stderr)
     sys.exit(0)
+
+def missing_spec_tests():
+    """`path.py::name` (or `path.py::Class::name[param]`) in specs/*.md must name a real test."""
+    missing = []
+    for spec in sorted(Path(top, "specs").rglob("*.md")) if os.path.isdir(os.path.join(top, "specs")) else []:
+        for ref in re.findall(r"[\w./-]+\.py(?:::[\w\[\]-]+)+", spec.read_text("utf-8", "replace")):
+            path, *names = ref.split("::")
+            name = re.sub(r"\[.*", "", names[-1])
+            file = Path(top, path)
+            if not file.is_file() or not re.search(rf"^\s*(?:async\s+)?def {re.escape(name)}\(",
+                                                   file.read_text("utf-8", "replace"), re.M):
+                missing.append(f"  {spec.relative_to(top)}: {ref}")
+    return missing
+
+gone = missing_spec_tests()
+if gone:
+    block("specs name tests that do not exist; rename them in the spec or write the test:\n"
+          + "\n".join(gone[:40]))
 
 # Sessions sharing this checkout share its .venv and tree: run one suite at a time.
 with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
@@ -92,5 +148,5 @@ with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
     blocked = again - at_head
     if not blocked:
         allow("only tests that also fail at HEAD failed; allowing")
-    block(f"{len(blocked)} test(s) pass at HEAD but fail in the working tree (the whole working "
+    block(f"{len(blocked)} test(s) fail in the working tree but not at HEAD (new tests included; the whole working "
           "tree, including other uncommitted changes):\n" + "\n".join(f"  {i}" for i in sorted(blocked)[:40]))

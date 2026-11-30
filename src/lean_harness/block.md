@@ -2,13 +2,14 @@
 ## Working rules
 
 - If anything is ambiguous, ask before implementing.
-- Show your plan and get approval before implementing.
+- Show your plan and get approval before implementing. Start the plan with a change card of at most 8 short lines: what will behave differently for me, what stays the same, the decisions you need from me (mark the ones that are hard to undo), and which spec lines change.
 - Write decisions and lessons to NOTES.md, and read it when you start.
-- Keep `specs/<area>.md` as the current intended behaviour of each area of the code, with my decisions and their reasons. Update it in the same commit as any change to that behaviour. Before fixing an issue, read the spec and fix against it; if the issue conflicts with the spec, tell me instead of changing the behaviour.
+- Keep `specs/<area>.md` as the current intended behaviour of each area of the code, with my decisions and their reasons. Name the test that checks each behaviour as `tests/<file>.py::<test>`; the commit hook checks that every named test exists. Update the spec in the same commit as any change to that behaviour. Before fixing an issue, read the spec and fix against it; if the issue conflicts with the spec, tell me instead of changing the behaviour.
 - Write tests, have one subagent review your diff, and fix what it finds.
 - Commit when you are done.
-- Other sessions may work in this checkout at the same time: stay on the current branch, do not create branches or worktrees, do not stash, reset or revert changes you did not make, and commit only your own files.
-- A git pre-commit hook runs the whole test suite (it can take minutes) and blocks the commit if a test that passed before now fails; do not run the whole suite yourself, run only the tests you touch, give `git commit` a long timeout, and fix whatever the hook reports.
+- Other sessions may work in this checkout at the same time: stay on the current branch, do not create branches or worktrees yourself, do not stash, reset or revert changes you did not make, and commit only your own files.
+- If this session started in a worktree (`claude -w`), commit there, and when you are done land it: in the main checkout run `git merge <your branch>`, not a rebase.
+- Git hooks run the whole test suite on every commit and merge (it can take minutes) and block it if a test that passed before now fails; do not run the whole suite yourself, run only the tests you touch, give `git commit` a long timeout, and fix whatever the hook reports.
 - Write each lesson as the exact command or step to take next time, not as a known issue.
 - End with a short summary for me: what changed, the assumptions you made, and what is not verified.
 <!-- lean-harness:end -->
