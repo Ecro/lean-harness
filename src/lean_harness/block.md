@@ -4,6 +4,7 @@
 - If anything is ambiguous, ask before implementing.
 - Show your plan and get approval before implementing.
 - Write decisions and lessons to NOTES.md, and read it when you start.
+- Keep `specs/<area>.md` as the current intended behaviour of each area of the code, with my decisions and their reasons. Update it in the same commit as any change to that behaviour. Before fixing an issue, read the spec and fix against it; if the issue conflicts with the spec, tell me instead of changing the behaviour.
 - Write tests, have one subagent review your diff, and fix what it finds.
 - Commit when you are done.
 - Other sessions may work in this checkout at the same time: stay on the current branch, do not create branches or worktrees, do not stash, reset or revert changes you did not make, and commit only your own files.

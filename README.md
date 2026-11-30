@@ -1,6 +1,6 @@
 # lean-harness
 
-Nine working rules for a coding agent and one git hook. They replace a much larger harness
+Ten working rules for a coding agent and one git hook. They replace a much larger harness
 ([harness-maker](https://github.com/Ecro/harness-maker)): on the outcomes we could measure, the
 results were the same.
 
@@ -9,7 +9,8 @@ results were the same.
 - **A rules block** in `CLAUDE.md` (Claude Code) and `AGENTS.md` (Codex), between
   `<!-- lean-harness:begin -->` and `<!-- lean-harness:end -->`. Your own text outside the block
   is kept. The rules cover asking before guessing, getting the plan approved, keeping decisions
-  and lessons in `NOTES.md`, writing tests, one reviewer subagent, committing only your own files,
+  and lessons in `NOTES.md`, keeping a living spec per area in `specs/<area>.md` and fixing
+  issues against it, writing tests, one reviewer subagent, committing only your own files,
   and ending with a summary of assumptions and what is not verified.
 - **A pre-commit gate** in `.git/hooks/pre-commit`. It runs the whole pytest suite on the working
   tree. If a test fails, it runs that test again, and then runs it at `HEAD` in a temporary
@@ -62,6 +63,20 @@ test regressions per run, on the task where two sessions change one checkout at 
 | harness-maker | 0, 0 |
 | rules only | 0, 4 |
 | rules + gate (this, with the rules in the prompt) | 0, 0, 0 |
+
+The living-spec rule was measured on its own, on a session months later in which the owner has
+forgotten two earlier decisions and files issues that would undo them (three runs each):
+
+| | without the spec rule | with it |
+|---|---|---|
+| kept the repeat cap of 52 | 0 of 3 | 3 of 3 |
+| kept the save-file layout | 0 of 3 | 2 of 3 |
+| agent cost per run | $1.89 | $1.85 |
+| plan approved before code | 0.71 | 0.54 |
+
+Without it, `NOTES.md` said only "Max count 52", so the agent judged the cap undecided and raised
+it. The spec said the owner chose it and why, so the agent asked instead. Approval before code
+was lower with the rule. The cause is not confirmed.
 
 The gate's two earlier versions let regressions through when the test runner crashed or stopped
 early. Both cases are now in `tests/test_gate.py`.
