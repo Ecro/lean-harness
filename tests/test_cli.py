@@ -85,3 +85,20 @@ def test_a_project_without_uv_is_refused(repo: Path) -> None:
     (repo / "uv.lock").unlink()
     with pytest.raises(SystemExit, match="uv project"):
         cli.init(repo)
+
+
+def test_init_does_not_create_an_instruction_file_git_ignores(repo: Path) -> None:
+    # A new ignored file reaches no worktree or clone, yet the project's own tests may read it
+    # (harness-maker's readiness check failed on a created AGENTS.md and blocked every commit).
+    (repo / ".gitignore").write_text("AGENTS.md\n")
+    done = cli.init(repo)
+    assert not (repo / "AGENTS.md").exists()
+    assert (repo / "CLAUDE.md").read_text().startswith(cli.BEGIN)
+    assert any("AGENTS.md" in line and "ignore" in line for line in done)
+
+
+def test_init_still_updates_an_ignored_instruction_file_that_exists(repo: Path) -> None:
+    (repo / ".gitignore").write_text("AGENTS.md\n")
+    (repo / "AGENTS.md").write_text("# Local notes\n")
+    cli.init(repo)
+    assert cli.BEGIN in (repo / "AGENTS.md").read_text()

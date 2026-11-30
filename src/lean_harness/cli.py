@@ -31,6 +31,11 @@ def _hook_paths(repo: Path) -> list[Path]:
     return [hooks / name for name in HOOKS]
 
 
+def _ignored(repo: Path, name: str) -> bool:
+    p = subprocess.run(["git", "check-ignore", "-q", name], cwd=repo, check=False)
+    return p.returncode == 0
+
+
 def _ours(hook: Path) -> bool:
     return GATE_MARK in hook.read_text("utf-8", errors="replace")
 
@@ -51,6 +56,11 @@ def init(repo: Path) -> list[str]:
     for name in INSTRUCTION_FILES:
         path = top / name
         old = path.read_text("utf-8") if path.exists() else ""
+        if not path.exists() and _ignored(top, name):
+            # A new ignored file reaches no worktree or clone, but the project's own tests may
+            # still read it, so the gate would compare a working tree that HEAD never has.
+            done.append(f"skipped {name} (git ignores it)")
+            continue
         if BLOCK_RE.search(old):
             new = BLOCK_RE.sub(lambda _: block, old, count=1)
         else:
