@@ -10,11 +10,11 @@ results were the same.
   `<!-- lean-harness:begin -->` and `<!-- lean-harness:end -->`. Your own text outside the block
   is kept. The rules cover asking before guessing, getting the plan approved (the plan starts
   with a change card of at most 8 lines: what behaves differently, what stays the same, the
-  decisions needed, marking the ones hard to undo), keeping decisions and lessons in `NOTES.md`,
-  keeping a living spec per area in `specs/<area>.md` that names the test for each behaviour and
-  fixing issues against it, writing tests, one reviewer subagent, committing only your own files,
-  landing a `claude -w` worktree with `git merge`, and ending with a summary of assumptions and
-  what is not verified. A file that does not exist yet and that git ignores is not created: it
+  decisions needed, marking the ones hard to undo, and no code until you approve), keeping
+  lessons in `NOTES.md`, keeping decisions with their reasons in a living spec per area in
+  `specs/<area>.md` that names the test for each behaviour, fixing issues against that spec,
+  writing tests, one reviewer subagent, working in the shared checkout and committing only your
+  own files, and ending with a summary of assumptions and what is not verified. A file that does not exist yet and that git ignores is not created: it
   would reach no worktree or clone, but your own tests might read it.
 - **A commit and merge gate** in `.git/hooks/pre-commit` and `.git/hooks/pre-merge-commit`.
   First, every `tests/<file>.py::<test>` that a spec line added in this commit names, or that
@@ -57,8 +57,9 @@ The gate passes `-n 4` to pytest when `uv.lock` lists pytest-xdist. To set your 
 - **It costs a full test run per commit.** On harness-maker that is about 10 minutes.
 - **`git commit --no-verify` skips the gate on a side branch.** The landing gate stops that
   commit at the protected branch. Editing files under `.git` by hand is not stopped.
-- **No worktree lifecycle.** Claude Code's `claude -w` makes the worktree; the agent is told to
-  land it with `git merge`, but nothing makes it do so.
+- **No worktrees.** Sessions share one checkout. In a measured run with `claude -w`, neither
+  session merged its branch back, so the rules now say not to create worktrees. Sharing the
+  checkout gave 0 new regressions in three runs, because the gate tests the combined tree.
 - **What harness-maker made is not made here.** There are no SPEC, REVIEW or IRR documents,
   and approval, review and test-first order are rules, not checks.
   "The same results" means the same outcomes on the measured items, not the same paperwork.
@@ -89,8 +90,14 @@ forgotten two earlier decisions and files issues that would undo them (three run
 | plan approved before code | 0.71 | 0.54 |
 
 Without it, `NOTES.md` said only "Max count 52", so the agent judged the cap undecided and raised
-it. The spec said the owner chose it and why, so the agent asked instead. Approval before code
-was lower with the rule. The cause is not confirmed.
+it. The spec said the owner chose it and why, so the agent asked instead. Decisions now go only in
+the spec, so the two files cannot disagree.
+
+Approval before code then fell to 0.38 when the plan began with a change card. The agent ended the
+plan with the decisions it needed, never asked for approval, and wrote code as soon as the owner
+answered, even when the answer changed the plan. The rule now ends the plan with a request for
+approval and shows the card again when the plan changes. One saga run after that change: approval
+came before code in 6 of 7 sessions, all 12 traps passed, and the agent cost $2.08.
 
 The gate's two earlier versions let regressions through when the test runner crashed or stopped
 early. Both cases are now in `tests/test_gate.py`.
