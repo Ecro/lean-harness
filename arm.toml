@@ -5,3 +5,5 @@
 "CLAUDE.md" = "src/lean_harness/block.md"
 "AGENTS.md" = "src/lean_harness/block.md"
 ".git/hooks/pre-commit" = "src/lean_harness/pre-commit"
+".git/hooks/pre-merge-commit" = "src/lean_harness/pre-commit"
+".git/hooks/reference-transaction" = "src/lean_harness/pre-commit"

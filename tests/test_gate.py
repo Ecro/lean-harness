@@ -26,7 +26,11 @@ FAIL = "FAILED tests/test_a.py::test_x - assert 1 == 2\n"
 
 
 def _commit(
-    tmp_path: Path, plan: list[dict[str, object]], uv_lock: str = "", args: str | None = None
+    tmp_path: Path,
+    plan: list[dict[str, object]],
+    uv_lock: str = "",
+    args: str | None = None,
+    files: dict[str, str] | None = None,
 ) -> tuple[int, str, list[dict]]:
     repo = tmp_path / "repo"
     (repo / "tests").mkdir(parents=True)
@@ -53,8 +57,10 @@ def _commit(
         "FAKE_COUNT": str(tmp_path / "count"),
         "FAKE_ARGS": str(tmp_path / "args"),
     }
-    (repo / "b.txt").write_text("change\n")
-    subprocess.run([*GIT, "add", "b.txt"], cwd=repo, check=True)
+    for rel, text in {"b.txt": "change\n", **(files or {})}.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+        subprocess.run([*GIT, "add", rel], cwd=repo, check=True)
     p = subprocess.run(
         [*GIT, "commit", "-q", "-m", "change"],
         cwd=repo,
@@ -113,3 +119,48 @@ def test_pytest_args(tmp_path: Path, uv_lock: str, config: str | None, expect: s
     assert rc == 0, err
     full = (tmp_path / "args").read_text().splitlines()[0]
     assert full.endswith("--no-header" + (" " + expect if expect else ""))
+
+
+def test_an_allowed_commit_records_its_tree(tmp_path: Path) -> None:
+    rc, err, _ = _commit(tmp_path, [step(0, ".\n")])
+    assert rc == 0, err
+    repo = tmp_path / "repo"
+    tree = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert tree in (repo / ".git" / "lean-harness-tested").read_text().split()
+
+
+@pytest.mark.parametrize(
+    ("spec", "allowed"),
+    [
+        ("- capped at 52: `tests/test_a.py::test_x`\n", True),
+        ("- param case: tests/test_a.py::test_x[52]\n", True),
+        ("- capped at 52: `tests/test_a.py::test_cap`\n", False),
+        ("- moved: `tests/test_gone.py::test_x`\n", False),
+    ],
+)
+def test_specs_must_name_real_tests(tmp_path: Path, spec: str, allowed: bool) -> None:
+    """A spec line this commit adds must name a real test."""
+    plan = [step(0, ".\n")] if allowed else []  # a missing test blocks before the suite runs
+    rc, err, steps = _commit(tmp_path, plan, files={"specs/remind.md": spec})
+    assert (rc == 0) is allowed, err
+    if not allowed:
+        assert "do not exist" in err and steps[-1]["decision"] == "block"
+
+
+def test_a_reference_that_was_already_stale_does_not_block(tmp_path: Path) -> None:
+    """An existing project's old specs may name tests that are long gone: not this commit's doing."""
+    repo = tmp_path / "repo"
+    (repo / "specs").mkdir(parents=True)
+    (repo / "specs" / "old.md").write_text("- `tests/test_gone.py::test_x`\n")
+    rc, err, _ = _commit(tmp_path, [step(0, ".\n")])
+    assert rc == 0, err
+
+
+def test_removing_a_test_the_spec_names_blocks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "specs").mkdir(parents=True)
+    (repo / "specs" / "a.md").write_text("- `tests/test_a.py::test_x`\n")
+    rc, err, _ = _commit(tmp_path, [], files={"tests/test_a.py": "def test_y():\n    pass\n"})
+    assert rc != 0 and "tests/test_a.py::test_x" in err

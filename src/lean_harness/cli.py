@@ -13,6 +13,9 @@ BEGIN, END = "<!-- lean-harness:begin", "<!-- lean-harness:end -->"
 BLOCK_RE = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?", re.DOTALL)
 GATE_MARK = "lean-harness gate"
 INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")  # Claude Code reads the first, Codex the second
+# One script, three hooks: commits and merges are tested, and the protected branch only moves to
+# a tested tree (it dispatches on the name it is run under).
+HOOKS = ("pre-commit", "pre-merge-commit", "reference-transaction")
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -22,9 +25,19 @@ def _git(repo: Path, *args: str) -> str:
     return p.stdout.strip()
 
 
-def _hook_path(repo: Path) -> Path:
+def _hook_paths(repo: Path) -> list[Path]:
     """Honours core.hooksPath, so the gate lands where git will actually run it."""
-    return (repo / _git(repo, "rev-parse", "--git-path", "hooks")).resolve() / "pre-commit"
+    hooks = (repo / _git(repo, "rev-parse", "--git-path", "hooks")).resolve()
+    return [hooks / name for name in HOOKS]
+
+
+def _ignored(repo: Path, name: str) -> bool:
+    p = subprocess.run(["git", "check-ignore", "-q", name], cwd=repo, check=False)
+    return p.returncode == 0
+
+
+def _ours(hook: Path) -> bool:
+    return GATE_MARK in hook.read_text("utf-8", errors="replace")
 
 
 def init(repo: Path) -> list[str]:
@@ -33,16 +46,21 @@ def init(repo: Path) -> list[str]:
         # The gate compares against HEAD in a fresh checkout with its own `uv run` environment;
         # without uv that environment could import the working tree and hide a regression.
         raise SystemExit("lean-harness: needs a uv project (uv.lock) whose tests run with pytest.")
-    hook = _hook_path(top)
-    if hook.exists() and GATE_MARK not in hook.read_text("utf-8", errors="replace"):
-        raise SystemExit(
-            f"lean-harness: {hook} already exists and is not ours; merge it by hand or remove it."
-        )
+    for hook in _hook_paths(top):
+        if hook.exists() and not _ours(hook):
+            raise SystemExit(
+                f"lean-harness: {hook} already exists and is not ours; merge it by hand or remove it."
+            )
     done = []
     block = files("lean_harness").joinpath("block.md").read_text("utf-8")
     for name in INSTRUCTION_FILES:
         path = top / name
         old = path.read_text("utf-8") if path.exists() else ""
+        if not path.exists() and _ignored(top, name):
+            # A new ignored file reaches no worktree or clone, but the project's own tests may
+            # still read it, so the gate would compare a working tree that HEAD never has.
+            done.append(f"skipped {name} (git ignores it)")
+            continue
         if BLOCK_RE.search(old):
             new = BLOCK_RE.sub(lambda _: block, old, count=1)
         else:
@@ -51,12 +69,30 @@ def init(repo: Path) -> list[str]:
             path.write_text(new, encoding="utf-8")
             done.append(f"{'updated' if old else 'created'} {name}")
     gate = files("lean_harness").joinpath("pre-commit").read_text("utf-8")
-    if not hook.exists() or hook.read_text("utf-8") != gate:
-        hook.parent.mkdir(parents=True, exist_ok=True)
-        hook.write_text(gate, encoding="utf-8")
-        hook.chmod(0o755)
-        done.append(f"installed {hook}")
+    for hook in _hook_paths(top):
+        if not hook.exists() or hook.read_text("utf-8") != gate:
+            hook.parent.mkdir(parents=True, exist_ok=True)
+            hook.write_text(gate, encoding="utf-8")
+            hook.chmod(0o755)
+            done.append(f"installed {hook}")
+    branch = subprocess.run(
+        ["git", "symbolic-ref", "--short", "-q", "HEAD"],
+        cwd=top,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    if branch and branch != _config(top, "lean-harness.branch"):
+        _git(top, "config", "lean-harness.branch", branch)
+        done.append(f"protected branch: {branch} (moves only to tested trees)")
     return done
+
+
+def _config(repo: Path, key: str) -> str:
+    p = subprocess.run(
+        ["git", "config", "--get", key], cwd=repo, capture_output=True, text=True, check=False
+    )
+    return p.stdout.strip()
 
 
 def remove(repo: Path) -> list[str]:
@@ -75,10 +111,12 @@ def remove(repo: Path) -> list[str]:
         else:
             path.unlink()
         done.append(f"removed the block from {name}")
-    hook = _hook_path(top)
-    if hook.exists() and GATE_MARK in hook.read_text("utf-8", errors="replace"):
-        hook.unlink()
-        done.append(f"removed {hook}")
+    for hook in _hook_paths(top):
+        if hook.exists() and _ours(hook):
+            hook.unlink()
+            done.append(f"removed {hook}")
+    if _config(top, "lean-harness.branch"):
+        _git(top, "config", "--unset", "lean-harness.branch")
     return done
 
 

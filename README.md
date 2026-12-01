@@ -1,6 +1,6 @@
 # lean-harness
 
-Ten working rules for a coding agent and one git hook. They replace a much larger harness
+Working rules for a coding agent and one gate script installed as three git hooks. They replace a much larger harness
 ([harness-maker](https://github.com/Ecro/harness-maker)): on the outcomes we could measure, the
 results were the same.
 
@@ -8,16 +8,27 @@ results were the same.
 
 - **A rules block** in `CLAUDE.md` (Claude Code) and `AGENTS.md` (Codex), between
   `<!-- lean-harness:begin -->` and `<!-- lean-harness:end -->`. Your own text outside the block
-  is kept. The rules cover asking before guessing, getting the plan approved, keeping decisions
-  and lessons in `NOTES.md`, keeping a living spec per area in `specs/<area>.md` and fixing
-  issues against it, writing tests, one reviewer subagent, committing only your own files,
-  and ending with a summary of assumptions and what is not verified.
-- **A pre-commit gate** in `.git/hooks/pre-commit`. It runs the whole pytest suite on the working
+  is kept. The rules cover asking before guessing, getting the plan approved (the plan starts
+  with a change card of at most 8 lines: what behaves differently, what stays the same, the
+  decisions needed, marking the ones hard to undo), keeping decisions and lessons in `NOTES.md`,
+  keeping a living spec per area in `specs/<area>.md` that names the test for each behaviour and
+  fixing issues against it, writing tests, one reviewer subagent, committing only your own files,
+  landing a `claude -w` worktree with `git merge`, and ending with a summary of assumptions and
+  what is not verified. A file that does not exist yet and that git ignores is not created: it
+  would reach no worktree or clone, but your own tests might read it.
+- **A commit and merge gate** in `.git/hooks/pre-commit` and `.git/hooks/pre-merge-commit`.
+  First, every `tests/<file>.py::<test>` that a spec line added in this commit names, or that
+  existed at `HEAD`, must still be defined. Then it runs the whole pytest suite on the working
   tree. If a test fails, it runs that test again, and then runs it at `HEAD` in a temporary
   checkout. The commit is blocked when a test passes at `HEAD` and fails now. A suite that does
   not run to the end also blocks (pytest exit codes other than 0 and 1). A test that passes on the
   re-run, or that already fails at `HEAD`, does not block. Hooks that run at the same time take
   turns. Each run is logged to `.git/lean-harness.log`.
+- **A landing gate** in `.git/hooks/reference-transaction`. The branch that was checked out at
+  `init` (`git config lean-harness.branch`) only moves to a tree the gate tested, to an older
+  commit, or to a commit already on a remote. So a commit made with `--no-verify`, or a rebased
+  branch that was never tested as a whole, cannot reach it. A blocked fast-forward leaves the
+  branch's changes staged; `git commit` then tests them.
 
 That is the whole harness. The rules are enough for the work an agent already does well. The
 gate is the part an instruction could not do: the agent decides it is finished, and the commit
@@ -31,7 +42,7 @@ uvx --from git+https://github.com/Ecro/lean-harness lean-harness remove
 ```
 
 `init` can be run again. It updates the block in place and leaves everything else as it is. It
-refuses to replace a pre-commit hook that it did not install. The hook lives in `.git`, so run
+refuses to replace a hook that it did not install. The hooks live in `.git`, so run
 `init` again after a fresh clone.
 
 The gate passes `-n 4` to pytest when `uv.lock` lists pytest-xdist. To set your own arguments:
@@ -44,9 +55,12 @@ The gate passes `-n 4` to pytest when `uv.lock` lists pytest-xdist. To set your 
 - **The gate checks the whole working tree.** A failure in another session's uncommitted change
   also blocks your commit. The hook's message says so.
 - **It costs a full test run per commit.** On harness-maker that is about 10 minutes.
-- **`git commit --no-verify` skips the gate.** The rules tell the agent not to use it, but
-  nothing enforces that.
-- **What harness-maker made is not made here.** There are no SPEC, REVIEW or IRR documents.
+- **`git commit --no-verify` skips the gate on a side branch.** The landing gate stops that
+  commit at the protected branch. Editing files under `.git` by hand is not stopped.
+- **No worktree lifecycle.** Claude Code's `claude -w` makes the worktree; the agent is told to
+  land it with `git merge`, but nothing makes it do so.
+- **What harness-maker made is not made here.** There are no SPEC, REVIEW or IRR documents,
+  and approval, review and test-first order are rules, not checks.
   "The same results" means the same outcomes on the measured items, not the same paperwork.
 
 ## How it was measured
