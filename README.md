@@ -14,7 +14,8 @@ results were the same.
   lessons in `NOTES.md`, keeping decisions with their reasons in a living spec per area in
   `specs/<area>.md` that names the test for each behaviour, fixing issues against that spec,
   writing tests, one reviewer subagent, working in the shared checkout and committing only your
-  own files, and ending with a summary of assumptions and what is not verified. A file that does not exist yet and that git ignores is not created: it
+  own files, and ending with a summary of what behaves differently, which of your beliefs
+  about the code no longer hold, assumptions, new risks and what is not verified. A file that does not exist yet and that git ignores is not created: it
   would reach no worktree or clone, but your own tests might read it.
 - **A commit and merge gate** in `.git/hooks/pre-commit` and `.git/hooks/pre-merge-commit`.
   First, every `tests/<file>.py::<test>` that a spec line added in this commit names, or that
@@ -47,6 +48,14 @@ refuses to replace a hook that it did not install. The hooks live in `.git`, so 
 
 The gate passes `-n 4` to pytest when `uv.lock` lists pytest-xdist. To set your own arguments:
 `git config lean-harness.pytest-args "-n 8 -m 'not slow'"`.
+
+## Codex
+
+Codex reads the same rules from `AGENTS.md` (up to 32 KiB by default; the block is about 2 KiB).
+The gate is plain git hooks, so it runs whichever agent commits. Codex's default
+`workspace-write` sandbox keeps `.git` read-only, so a commit there fails until it runs outside
+the sandbox; the rules tell the agent to ask for that and never to skip the hooks. This has not
+been run with Codex yet.
 
 ## Limits
 
