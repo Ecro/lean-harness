@@ -1,0 +1,208 @@
+"""Which checks the gate runs, where, and against what: CI-derived commands, work branches,
+non-pytest checks compared with HEAD, and `git land`."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from lean_harness import cli
+
+HOOK = Path(__file__).resolve().parents[1] / "src" / "lean_harness" / "pre-commit"
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"]
+# A stand-in linter: fails while a file named `lint-error` exists in the checkout it runs in.
+FAKE_RUFF = "#!{python}\nimport os, sys\nsys.exit(1 if os.path.exists('lint-error') else 0)\n"
+
+WORKFLOW = """\
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: uv sync
+      - run: uv run ruff check .   # lint
+      - name: types
+        run: |
+          uv run mypy src \\
+            tests
+      - name: optional
+        continue-on-error: true
+        run: uv run pytest -m slow
+      - run: "uv run pytest -x -q"
+"""
+NIGHTLY = "on:\n  schedule:\n    - cron: '0 3 * * *'\njobs:\n  n:\n    steps:\n      - run: uv run pyright\n"
+
+
+def checks(repo: Path) -> dict:
+    p = subprocess.run(
+        [sys.executable, str(HOOK), "checks"], cwd=repo, capture_output=True, text=True, check=True
+    )
+    return json.loads(p.stdout)
+
+
+def git(repo: Path, *args: str, check: bool = True, env: dict | None = None):
+    return subprocess.run(
+        [*GIT, *args], cwd=repo, capture_output=True, text=True, check=check, env=env
+    )
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    r = tmp_path / "repo"
+    git(tmp_path, "init", "-q", "-b", "main", str(r))
+    (r / "a.txt").write_text("a\n")
+    git(r, "add", ".")
+    git(r, "commit", "-q", "-m", "base")
+    return r
+
+
+def test_checks_come_from_the_gating_ci_workflows(repo: Path) -> None:
+    wf = repo / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "ci.yml").write_text(WORKFLOW)
+    (wf / "nightly.yml").write_text(NIGHTLY)
+    (repo / "uv.lock").write_text("")
+    got = checks(repo)
+    assert got["source"] == "CI workflows"
+    assert [(c["kind"], c["cmd"]) for c in got["checks"]] == [
+        ("lint", "uv run --frozen ruff check ."),
+        ("type", "uv run --frozen mypy src tests"),
+        ("test", "uv run --frozen pytest -x -q"),  # the continue-on-error step is skipped
+    ]
+
+
+@pytest.mark.parametrize(
+    ("on", "gating"),
+    [
+        ("on: push", True),
+        ("on:\n  pull_request:\n    branches: [main]", True),
+        ("'on':\n  - push", True),
+        ("on:\n  workflow_dispatch:\n  release:", False),
+    ],
+)
+def test_only_push_and_pull_request_workflows_count(repo: Path, on: str, gating: bool) -> None:
+    wf = repo / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "ci.yaml").write_text(f"{on}\njobs:\n  t:\n    steps:\n      - run: cargo test\n")
+    assert [c["cmd"] for c in checks(repo)["checks"]] == (["cargo test"] if gating else [])
+
+
+def test_configured_checks_replace_ci_and_lockfiles_pick_the_setup(repo: Path) -> None:
+    git(repo, "config", "--add", "lean-harness.check", "npm test")
+    git(repo, "config", "--add", "lean-harness.check", "npx eslint .")
+    (repo / "package-lock.json").write_text("{}")
+    got = checks(repo)
+    assert [(c["kind"], c["cmd"]) for c in got["checks"]] == [
+        ("other", "npm test"),
+        ("lint", "npx eslint ."),
+    ]
+    assert got["setup"] == "npm ci"
+
+
+def _gate(repo: Path, tmp_path: Path, *checks_: str) -> dict:
+    for name in cli.HOOKS:
+        hook = repo / ".git" / "hooks" / name
+        hook.write_text(HOOK.read_text())
+        hook.chmod(0o755)
+    for c in checks_:
+        git(repo, "config", "--add", "lean-harness.check", c)
+    git(repo, "config", "alias.land", cli.LAND)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "ruff").write_text(FAKE_RUFF.format(python=sys.executable))
+    (bin_dir / "ruff").chmod(0o755)
+    return {
+        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+    }
+
+
+def _commit(repo: Path, env: dict, name: str, text: str = "x\n") -> subprocess.CompletedProcess:
+    (repo / name).write_text(text)
+    git(repo, "add", name)
+    return git(repo, "commit", "-q", "-m", name, check=False, env=env)
+
+
+def _records(repo: Path) -> list[dict]:
+    lines = (repo / ".git" / "lean-harness-tested").read_text().splitlines()
+    return [json.loads(x) for x in lines]
+
+
+def test_a_work_branch_commit_runs_only_lint_and_type(repo: Path, tmp_path: Path) -> None:
+    env = _gate(repo, tmp_path, "ruff check .", "false")  # `false` would fail as a test check
+    git(repo, "checkout", "-q", "-b", "work")
+    p = _commit(repo, env, "b.txt")
+    assert p.returncode == 0, p.stderr
+    assert _records(repo)[-1]["full"] is False
+    assert list(_records(repo)[-1]["failed"]) == ["ruff check ."]
+    git(repo, "checkout", "-q", "main")
+    ff = git(repo, "merge", "-q", "--ff-only", "work", check=False, env=env)
+    assert ff.returncode != 0 and "git land" in ff.stderr  # tests have not run on that tree
+
+
+def test_a_lint_error_that_head_does_not_have_blocks(repo: Path, tmp_path: Path) -> None:
+    env = _gate(repo, tmp_path, "ruff check .")
+    p = _commit(repo, env, "lint-error")
+    assert p.returncode != 0 and "passes at HEAD and fails now" in p.stderr
+
+
+def test_a_lint_error_already_at_head_does_not_block(repo: Path, tmp_path: Path) -> None:
+    (repo / "lint-error").write_text("old\n")
+    git(repo, "add", "lint-error")
+    git(repo, "commit", "-q", "--no-verify", "-m", "old lint error")
+    env = _gate(repo, tmp_path, "ruff check .")
+    p = _commit(repo, env, "b.txt")
+    assert p.returncode == 0, p.stderr
+    assert "also fails at HEAD" in p.stderr
+    # HEAD's result was recorded, so the next commit reads it instead of checking HEAD out.
+    head = [r for r in _records(repo) if not r["full"]]
+    assert head and head[0]["failed"] == {"ruff check .": True}
+    p = _commit(repo, env, "c.txt")
+    assert p.returncode == 0, p.stderr
+    log = (repo / ".git" / "lean-harness.log").read_text().splitlines()
+    assert sum(json.loads(x).get("step") == "head" for x in log) == 1
+
+
+def test_land_merges_a_worktree_branch_through_the_full_checks(repo: Path, tmp_path: Path) -> None:
+    env = _gate(repo, tmp_path, "ruff check .", "test ! -e broken")
+    wt = tmp_path / "wt"
+    git(repo, "worktree", "add", "-q", "-b", "work", str(wt))
+    p = _commit(wt, env, "broken")  # only lint runs on the work branch
+    assert p.returncode == 0, p.stderr
+    land = git(wt, "land", check=False, env=env)
+    assert land.returncode != 0 and "test ! -e broken" in land.stderr
+    git(repo, "merge", "--abort", check=False)
+    assert git(repo, "log", "--format=%s").stdout.split() == ["base"]
+    git(wt, "rm", "-q", "broken")
+    git(wt, "commit", "-q", "-m", "fix", env=env)
+    land = git(wt, "land", check=False, env=env)
+    assert land.returncode == 0, land.stderr
+    assert git(repo, "log", "-1", "--format=%s").stdout.strip() == "Merge branch 'work'"
+    assert not (repo / "broken").exists()
+
+
+def test_a_work_branch_commit_runs_the_test_files_it_changes(repo: Path, tmp_path: Path) -> None:
+    env = _gate(repo, tmp_path, "pytest")
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "pytest").write_text(
+        f"#!{sys.executable}\nimport sys\nopen('{tmp_path}/args', 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "bad = [a for a in sys.argv[1:] if a.startswith('test_bad.py')]\n"
+        "print('FAILED test_bad.py::test_x - boom' if bad else '')\nsys.exit(1 if bad else 0)\n"
+    )
+    (bin_dir / "pytest").chmod(0o755)
+    git(repo, "checkout", "-q", "-b", "work")
+    assert _commit(repo, env, "notes.txt").returncode == 0  # no test file: pytest does not run
+    assert not (tmp_path / "args").exists()
+    p = _commit(repo, env, "test_ok.py", "def test_x():\n    pass\n")
+    assert p.returncode == 0, p.stderr
+    assert (tmp_path / "args").read_text().split()[-1] == "test_ok.py"
+    assert "pytest" not in _records(repo)[-1]["failed"]  # a partial run is no baseline
+    p = _commit(repo, env, "test_bad.py", "def test_x():\n    assert 0\n")
+    assert p.returncode != 0 and "test_bad.py::test_x" in p.stderr

@@ -81,10 +81,26 @@ def test_hooks_path_is_honoured(repo: Path) -> None:
     assert cli.GATE_MARK in (repo / ".githooks" / "pre-commit").read_text()
 
 
-def test_a_project_without_uv_is_refused(repo: Path) -> None:
+def test_a_project_with_nothing_to_check_is_refused(repo: Path) -> None:
     (repo / "uv.lock").unlink()
-    with pytest.raises(SystemExit, match="uv project"):
+    with pytest.raises(SystemExit, match="lean-harness.check"):
         cli.init(repo)
+
+
+def test_any_stack_with_a_named_check_is_accepted(repo: Path) -> None:
+    (repo / "uv.lock").unlink()
+    subprocess.run(["git", "config", "lean-harness.check", "go test ./..."], cwd=repo, check=True)
+    cli.init(repo)
+    line = cli.describe(repo)[1]
+    assert line.split()[:4] == ["test", "go", "test", "./..."] and "lands" in line
+    assert (
+        "land"
+        in subprocess.run(
+            ["git", "config", "alias.land"], cwd=repo, capture_output=True, text=True, check=True
+        ).stdout
+    )
+    cli.remove(repo)
+    assert subprocess.run(["git", "config", "alias.land"], cwd=repo, check=False).returncode != 0
 
 
 def test_init_does_not_create_an_instruction_file_git_ignores(repo: Path) -> None:

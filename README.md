@@ -13,23 +13,36 @@ results were the same.
   decisions needed, marking the ones hard to undo, and no code until you approve), keeping
   lessons in `NOTES.md`, keeping decisions with their reasons in a living spec per area in
   `specs/<area>.md` that names the test for each behaviour, fixing issues against that spec,
-  writing tests, one reviewer subagent, working in the shared checkout and committing only your
+  writing tests, one reviewer subagent, working in the shared checkout, landing a work branch with `git land`, committing only your
   own files, and ending with a summary of what behaves differently, which of your beliefs
   about the code no longer hold, assumptions, new risks and what is not verified. A file that does not exist yet and that git ignores is not created: it
   would reach no worktree or clone, but your own tests might read it.
 - **A commit and merge gate** in `.git/hooks/pre-commit` and `.git/hooks/pre-merge-commit`.
-  First, every `tests/<file>.py::<test>` that a spec line added in this commit names, or that
-  existed at `HEAD`, must still be defined. Then it runs the whole pytest suite on the working
-  tree. If a test fails, it runs that test again, and then runs it at `HEAD` in a temporary
-  checkout. The commit is blocked when a test passes at `HEAD` and fails now. A suite that does
-  not run to the end also blocks (pytest exit codes other than 0 and 1). A test that passes on the
-  re-run, or that already fails at `HEAD`, does not block. Hooks that run at the same time take
-  turns. Each run is logged to `.git/lean-harness.log`.
+  It runs the checks your CI runs: the lint, format, type and test commands in the
+  `.github/workflows` files that run on push or pull request, one per kind, the same choice
+  `hm check` makes (Python, JavaScript/TypeScript, Go and Rust tools). A uv project without CI
+  gets `uv run pytest`. `git config --add lean-harness.check "<command>"` replaces the list.
+  - On the protected branch, and when a branch lands, every check runs on the working tree.
+  - On a work branch, the lint, format and type checks run, plus pytest on the test files the
+    commit adds or changes.
+  A commit is blocked when a check that passes at `HEAD` fails now. pytest is compared test by
+  test: a failing test runs again (a pass drops it as flaky), then at `HEAD`. Other commands
+  pass or fail as a whole, so a check that already fails at `HEAD` guards nothing until it
+  passes again; the hook says so on every commit. `HEAD`'s result comes from the record its own
+  commit left, or else from running the check in a temporary checkout of `HEAD`, prepared with
+  `npm ci`, `pnpm install`, `yarn install` or `poetry install` when the lockfile is there (or
+  `git config lean-harness.setup "<command>"`). A run that does not finish blocks (pytest exit
+  codes other than 0 and 1), and CI's `-x`/`--maxfail` are dropped so a run cannot stop at the
+  first failure. Every `tests/<file>.py::<test>` that a spec line added in this commit names, or
+  that existed at `HEAD`, must still be defined. Hooks that run at the same time take turns.
+  Each run is logged to `.git/lean-harness.log`.
 - **A landing gate** in `.git/hooks/reference-transaction`. The branch that was checked out at
-  `init` (`git config lean-harness.branch`) only moves to a tree the gate tested, to an older
-  commit, or to a commit already on a remote. So a commit made with `--no-verify`, or a rebased
-  branch that was never tested as a whole, cannot reach it. A blocked fast-forward leaves the
-  branch's changes staged; `git commit` then tests them.
+  `init` (`git config lean-harness.branch`) only moves to a tree that passed every check, to an
+  older commit, or to a commit already on a remote. So a commit made with `--no-verify`, a
+  work-branch commit that ran only some checks, or a rebased branch cannot reach it.
+- **`git land [branch]`**, a git alias. It merges a work branch (for example a `claude -w`
+  worktree) into the protected branch where that is checked out, with `--no-ff`, so every check
+  runs on the merged tree.
 
 That is the whole harness. The rules are enough for the work an agent already does well. The
 gate is the part an instruction could not do: the agent decides it is finished, and the commit
@@ -42,12 +55,13 @@ uvx --from git+https://github.com/Ecro/lean-harness lean-harness init     # in y
 uvx --from git+https://github.com/Ecro/lean-harness lean-harness remove
 ```
 
-`init` can be run again. It updates the block in place and leaves everything else as it is. It
-refuses to replace a hook that it did not install. The hooks live in `.git`, so run
+`init` prints the checks it found and where each one runs. It can be run again: it updates the
+block in place and leaves everything else as it is. It refuses to replace a hook that it did not
+install, and a repository where it finds nothing to check. The hooks live in `.git`, so run
 `init` again after a fresh clone.
 
-The gate passes `-n 4` to pytest when `uv.lock` lists pytest-xdist. To set your own arguments:
-`git config lean-harness.pytest-args "-n 8 -m 'not slow'"`.
+The gate adds `-n 4` to a full pytest run when `uv.lock` lists pytest-xdist and CI's command
+sets no `-n`. To set your own arguments: `git config lean-harness.pytest-args "-n 8"`.
 
 ## Codex
 
@@ -59,16 +73,24 @@ been run with Codex yet.
 
 ## Limits
 
-- **uv + pytest only.** The comparison at `HEAD` needs its own environment. Without uv, that
-  environment could import the working tree and hide the regression.
+- **Per-test comparison is pytest only.** Other test runners, and every lint and type check,
+  pass or fail as a whole. A pip project whose environment imports the working tree can make the
+  `HEAD` run look like the working tree; uv, poetry and the JavaScript lockfiles get their own
+  environment per checkout.
+- **Only one command per kind.** Like `hm check`, a second test command in CI is not run.
+  Commands that are not a known tool (`make test`, `npm test`) need `lean-harness.check`, and
+  then run only on the protected branch and when a branch lands.
 - **The gate checks the whole working tree.** A failure in another session's uncommitted change
   also blocks your commit. The hook's message says so.
-- **It costs a full test run per commit.** On harness-maker that is about 10 minutes.
+- **The full suite runs per commit on the protected branch and per landing.** On
+  harness-maker that is about 10 minutes. A work-branch commit there took 2 to 45 seconds
+  (ruff, mypy and the changed test file; 45 s when `HEAD` had no record and was checked out).
 - **`git commit --no-verify` skips the gate on a side branch.** The landing gate stops that
   commit at the protected branch. Editing files under `.git` by hand is not stopped.
-- **No worktrees.** Sessions share one checkout. In a measured run with `claude -w`, neither
-  session merged its branch back, so the rules now say not to create worktrees. Sharing the
-  checkout gave 0 new regressions in three runs, because the gate tests the combined tree.
+- **Landing is a rule.** In a measured run with `claude -w` (0.2), neither session merged its
+  branch back. `git land` makes it one command and the rules tell the agent to run it, but this
+  has not been measured yet. Sessions that share one checkout gave 0 new regressions in three
+  runs, because the gate tests the combined tree.
 - **What harness-maker made is not made here.** There are no SPEC, REVIEW or IRR documents,
   and approval, review and test-first order are rules, not checks.
   "The same results" means the same outcomes on the measured items, not the same paperwork.
