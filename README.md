@@ -42,7 +42,8 @@ results were the same.
   work-branch commit that ran only some checks, or a rebased branch cannot reach it.
 - **`git land [branch]`**, a git alias. It merges a work branch (for example a `claude -w`
   worktree) into the protected branch where that is checked out, with `--no-ff`, so every check
-  runs on the merged tree.
+  runs on the merged tree. Landings take turns, and a landing that the checks block or that
+  conflicts is undone, so the shared checkout is never left mid-merge.
 
 That is the whole harness. The rules are enough for the work an agent already does well. The
 gate is the part an instruction could not do: the agent decides it is finished, and the commit
