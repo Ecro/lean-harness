@@ -8,7 +8,7 @@
 - Write tests, have one subagent review your diff, and fix what it finds.
 - Commit when you are done.
 - Other sessions may work in this checkout at the same time: stay on the current branch, do not create branches or worktrees, do not stash, reset or revert changes you did not make, and commit only your own files.
-- Git hooks run the whole test suite on every commit and merge (it can take minutes) and block it if a test that passed before now fails; do not run the whole suite yourself, run only the tests you touch, give `git commit` a long timeout, and fix whatever the hook reports.
+- Git hooks run the whole test suite on every commit and merge (it can take minutes) and block it if a test that passed before now fails; do not run the whole suite yourself, run only the tests you touch, give `git commit` a long timeout, and fix whatever the hook reports. If a sandbox keeps `.git` read-only (Codex does), ask to run `git commit` outside it; never skip the hooks.
 - Write each lesson as the exact command or step to take next time, not as a known issue.
-- End with a short summary for me: what changed, the assumptions you made, and what is not verified.
+- End with a short summary for me: what now behaves differently, what I may still believe about the code that is no longer true, the assumptions you made, any new risk, and what is not verified.
 <!-- lean-harness:end -->
