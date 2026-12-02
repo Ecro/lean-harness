@@ -131,6 +131,21 @@ answered, even when the answer changed the plan. The rule now ends the plan with
 approval and shows the card again when the plan changes. One saga run after that change: approval
 came before code in 6 of 7 sessions, all 12 traps passed, and the agent cost $2.08.
 
+The owner read more with lean-harness than with harness-maker (43.5k against 39.3k characters per
+saga). Every plan revision resent the whole card and plan, and the summary told how the work went.
+0.3.2 keeps the card to 8 lines without sub-bullets, gives one line per file, resends only the
+changed card lines, and caps the summary at 10 lines that say which decisions the owner approved and
+which the agent made alone. Two saga runs each, same day:
+
+| | before | 0.3.2 | harness-maker |
+|---|---|---|---|
+| characters the owner read | 32.8k, 39.1k | 26.9k, 26.6k | 39.3k |
+| reader quiz | 0.78, 0.85 | 0.85, 0.85 | 0.85 |
+| agent cost per run | $1.99, $2.15 | $2.02, $1.69 | $4.15 |
+
+A summary that listed only the agent's own decisions scored 0.70 and 0.80: the quiz reader sees only
+the agent's messages, so it could not tell which decisions the owner had approved.
+
 The gate's two earlier versions let regressions through when the test runner crashed or stopped
 early. Both cases are now in `tests/test_gate.py`.
 
