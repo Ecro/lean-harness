@@ -1,8 +1,9 @@
-"""`lean-harness init` installs the rules block and the pre-commit gate; `remove` takes them out."""
+"""`lean-harness init` installs the rules block, the gate and `git land`; `remove` takes them out."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -16,6 +17,7 @@ INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")  # Claude Code reads the first, C
 # One script, three hooks: commits and merges are tested, and the protected branch only moves to
 # a tested tree (it dispatches on the name it is run under).
 HOOKS = ("pre-commit", "pre-merge-commit", "reference-transaction")
+LAND = '!"$(git rev-parse --git-path hooks/pre-commit)" land'  # `git land [branch]`
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -42,10 +44,12 @@ def _ours(hook: Path) -> bool:
 
 def init(repo: Path) -> list[str]:
     top = Path(_git(repo, "rev-parse", "--show-toplevel"))
-    if not (top / "uv.lock").is_file():
-        # The gate compares against HEAD in a fresh checkout with its own `uv run` environment;
-        # without uv that environment could import the working tree and hide a regression.
-        raise SystemExit("lean-harness: needs a uv project (uv.lock) whose tests run with pytest.")
+    found = _checks(top)
+    if not found["checks"]:
+        raise SystemExit(
+            "lean-harness: found no lint, type or test command in .github/workflows and no uv.lock;"
+            ' name them first with `git config --add lean-harness.check "<command>"`.'
+        )
     for hook in _hook_paths(top):
         if hook.exists() and not _ours(hook):
             raise SystemExit(
@@ -85,7 +89,28 @@ def init(repo: Path) -> list[str]:
     if branch and branch != _config(top, "lean-harness.branch"):
         _git(top, "config", "lean-harness.branch", branch)
         done.append(f"protected branch: {branch} (moves only to tested trees)")
+    if _config(top, "alias.land") != LAND:
+        _git(top, "config", "alias.land", LAND)
+        done.append("added `git land <branch>` (merges a work branch through the full checks)")
     return done
+
+
+def describe(top: Path) -> list[str]:
+    found = _checks(top)
+    out = [f"checks, from {found['source']}:"]
+    out += [f"  {c['kind']:6} {c['cmd']}  ({c['runs']})" for c in found["checks"]]
+    if found["setup"]:
+        out.append(f"  prepares a checkout of HEAD with: {found['setup']}")
+    return out
+
+
+def _checks(top: Path) -> dict:
+    """What the gate will run, asked of the gate itself so the two cannot disagree."""
+    gate = files("lean_harness").joinpath("pre-commit")
+    p = subprocess.run(
+        [sys.executable, str(gate), "checks"], cwd=top, capture_output=True, text=True, check=True
+    )
+    return json.loads(p.stdout)
 
 
 def _config(repo: Path, key: str) -> str:
@@ -117,6 +142,9 @@ def remove(repo: Path) -> list[str]:
             done.append(f"removed {hook}")
     if _config(top, "lean-harness.branch"):
         _git(top, "config", "--unset", "lean-harness.branch")
+    if _config(top, "alias.land") == LAND:
+        _git(top, "config", "--unset", "alias.land")
+        done.append("removed `git land`")
     return done
 
 
@@ -128,6 +156,10 @@ def main(argv: list[str] | None = None) -> int:
     done = (init if args.command == "init" else remove)(args.dir)
     print("\n".join(done) if done else "nothing to change", file=sys.stderr)
     if args.command == "init":
+        print(
+            "\n".join(describe(Path(_git(args.dir, "rev-parse", "--show-toplevel")))),
+            file=sys.stderr,
+        )
         print(
             "The hook lives in .git, so run `lean-harness init` again after a fresh clone.",
             file=sys.stderr,

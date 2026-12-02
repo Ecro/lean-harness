@@ -128,7 +128,10 @@ def test_an_allowed_commit_records_its_tree(tmp_path: Path) -> None:
     tree = subprocess.run(
         ["git", "rev-parse", "HEAD^{tree}"], cwd=repo, capture_output=True, text=True, check=True
     ).stdout.strip()
-    assert tree in (repo / ".git" / "lean-harness-tested").read_text().split()
+    lines = (repo / ".git" / "lean-harness-tested").read_text().splitlines()
+    assert {"tree": tree, "full": True, "failed": {"uv run --frozen pytest": []}} in [
+        json.loads(x) for x in lines
+    ]
 
 
 @pytest.mark.parametrize(
