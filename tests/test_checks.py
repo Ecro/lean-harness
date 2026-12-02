@@ -178,7 +178,10 @@ def test_land_merges_a_worktree_branch_through_the_full_checks(repo: Path, tmp_p
     assert p.returncode == 0, p.stderr
     land = git(wt, "land", check=False, env=env)
     assert land.returncode != 0 and "test ! -e broken" in land.stderr
-    git(repo, "merge", "--abort", check=False)
+    # The blocked merge is undone: other sessions share that checkout (a 0.3.0 run left it
+    # mid-merge, and no session could land after that).
+    assert git(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode != 0
+    assert git(repo, "status", "--porcelain").stdout == ""
     assert git(repo, "log", "--format=%s").stdout.split() == ["base"]
     git(wt, "rm", "-q", "broken")
     git(wt, "commit", "-q", "-m", "fix", env=env)
@@ -186,6 +189,19 @@ def test_land_merges_a_worktree_branch_through_the_full_checks(repo: Path, tmp_p
     assert land.returncode == 0, land.stderr
     assert git(repo, "log", "-1", "--format=%s").stdout.strip() == "Merge branch 'work'"
     assert not (repo / "broken").exists()
+
+
+def test_a_conflicting_land_is_undone_and_says_how_to_resolve(repo: Path, tmp_path: Path) -> None:
+    env = _gate(repo, tmp_path, "ruff check .")
+    wt = tmp_path / "wt"
+    git(repo, "worktree", "add", "-q", "-b", "work", str(wt))
+    assert _commit(wt, env, "a.txt", "theirs\n").returncode == 0
+    git(repo, "config", "lean-harness.check", "true")  # a cheap full check for main's own commit
+    assert _commit(repo, env, "a.txt", "ours\n").returncode == 0
+    land = git(wt, "land", check=False, env=env)
+    assert land.returncode != 0 and "git merge main" in land.stderr
+    assert git(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode != 0
+    assert (repo / "a.txt").read_text() == "ours\n"
 
 
 def test_a_work_branch_commit_runs_the_test_files_it_changes(repo: Path, tmp_path: Path) -> None:

@@ -194,21 +194,35 @@ if sys.argv[1:2] == ["land"]:
     for block in git("worktree", "list", "--porcelain", cwd=top).split("\n\n"):
         fields = dict(line.split(" ", 1) for line in block.splitlines() if " " in line)
         if fields.get("branch", "").removeprefix("refs/heads/") in targets:
-            where = fields["worktree"]
+            where, onto = fields["worktree"], fields["branch"].removeprefix("refs/heads/")
     if not branch or branch in targets:
         sys.exit(f"[lean-harness] land: name the work branch to land (`git land <branch>`).")
     if where is None:
         sys.exit(f"[lean-harness] land: {' or '.join(targets)} is not checked out in any worktree.")
+    def merging():
+        return subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=where,
+                              env=env, capture_output=True).returncode == 0
+    landing = open(os.path.join(common, "lean-harness-land.lock"), "w")  # one landing at a time
+    try:
+        fcntl.flock(landing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("[lean-harness] another branch is landing; waiting for it...", file=sys.stderr, flush=True)
+        fcntl.flock(landing, fcntl.LOCK_EX)
+    if merging():
+        sys.exit(f"[lean-harness] land: a merge that git land did not start is in progress in {where}; "
+                 "ask the owner to finish or abort it.")
     print(f"[lean-harness] merging {branch} into the checkout at {where}; the full checks run on "
           "the merged tree (this can take minutes)...", file=sys.stderr, flush=True)
     keep = {k: os.environ[k] for k in ("GIT_CONFIG_PARAMETERS",) if k in os.environ}  # `git -c`
     rc = subprocess.run(["git", "merge", "--no-ff", "--no-edit", branch], cwd=where,
                         env={**env, **keep}).returncode
     if rc:
-        print(f"[lean-harness] land did not finish. If the merge stopped on conflicts, resolve them in "
-              f"{where} and run `git commit` there; if the checks blocked it, fix the branch and run "
-              "`git land` again (`git merge --abort` there first if a merge is still in progress).",
-              file=sys.stderr)
+        if merging():  # a blocked or conflicted merge must not stay behind in a checkout others share
+            subprocess.run(["git", "merge", "--abort"], cwd=where, env=env, capture_output=True)
+        print(f"[lean-harness] land did not finish and was undone, so {where} is as it was. If the "
+              "checks blocked it, fix that on your branch, commit, and run `git land` again. If the "
+              f"merge had conflicts, run `git merge {onto}` on "
+              "your branch, resolve them there, commit, and run `git land` again.", file=sys.stderr)
     sys.exit(rc)
 
 # ---------------------------------------------------------------- reference-transaction
