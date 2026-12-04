@@ -13,7 +13,7 @@ results were the same.
   decisions needed, marking the ones hard to undo, and no code until you approve), keeping
   lessons in `NOTES.md`, keeping decisions with their reasons in a living spec per area in
   `specs/<area>.md` that names the test for each behaviour, fixing issues against that spec,
-  writing tests, one reviewer subagent, working in the shared checkout, landing a work branch with `git land`, committing only your
+  writing tests, one reviewer subagent, working in the shared checkout, landing a work branch with `git land` (or a pull request where the environment asks for one), committing only your
   own files, and ending with a summary of what behaves differently, which of your beliefs
   about the code no longer hold, assumptions, new risks and what is not verified. A file that does not exist yet and that git ignores is not created: it
   would reach no worktree or clone, but your own tests might read it.
@@ -24,8 +24,9 @@ results were the same.
   gets `uv run pytest`. `git config --add lean-harness.check "<command>"` replaces the list.
   - On the protected branch, and when a branch lands, every check runs on the working tree.
   - On a work branch, the lint, format and type checks run, plus pytest on the test files the
-    commit adds or changes and on those that name a changed non-Python test file or fixture. A
-    shallow clone gets a warning: tests that read older commits fail at `HEAD` too there.
+    commit adds or changes.
+  A shallow clone gets a warning on every commit: tests that read older commits fail at `HEAD`
+  too there, so their regressions pass.
   A commit is blocked when a check that passes at `HEAD` fails now. pytest is compared test by
   test: a failing test runs again (a pass drops it as flaky), then at `HEAD`. Other commands
   pass or fail as a whole, so a check that already fails at `HEAD` guards nothing until it
@@ -39,10 +40,20 @@ results were the same.
   Each run is logged to `.git/lean-harness.log`.
   A check that runs a tool a CI step makes first, such as `.venv/bin/pytest`, needs that tool
   in your checkout too: `init` marks it with `!` when it is missing, and the gate blocks with
-  that reason instead of a failed run. The checkout of `HEAD` links your venv when it is a plain
-  one (no editable install of your code, no setup command); otherwise `lean-harness.setup` must
-  make the tool there, and the gate blocks until it does rather than read a missing tool as a
-  failure at `HEAD`.
+  that reason instead of a failed run. The temporary checkout of `HEAD` lacks it as well, and
+  the gate blocks until `lean-harness.setup` makes it there rather than read a missing tool as a
+  failure at `HEAD`. When CI builds that venv with `uv venv` and `uv pip install` (no editable
+  install of your code), link the main checkout's venv:
+
+  ```
+  git config lean-harness.setup 'ln -s "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.venv" .venv'
+  ```
+
+  It replaces the automatic `npm ci`/`poetry install` step, so put that first when you need it
+  (`npm ci && ln -s ...`). Do not link when the venv has an editable install of your code or when
+  a check runs `uv run`/`uv sync`: `HEAD`'s run would import your changed code, or write into
+  your venv through the link. Build a venv in the checkout instead (`uv venv .venv && uv pip
+  install ...`). In a worktree with its own venv, link that venv's absolute path.
 - **A landing gate** in `.git/hooks/reference-transaction`. The branch that was checked out at
   `init` (`git config lean-harness.branch`) only moves to a tree that passed every check, to an
   older commit, or to a commit already on a remote. So a commit made with `--no-verify`, a
@@ -73,7 +84,7 @@ sets no `-n`. To set your own arguments: `git config lean-harness.pytest-args "-
 
 ## Codex
 
-Codex reads the same rules from `AGENTS.md` (up to 32 KiB by default; the block is about 2 KiB).
+Codex reads the same rules from `AGENTS.md` (up to 32 KiB by default; the block is about 3 KiB).
 The gate is plain git hooks, so it runs whichever agent commits. Codex's default
 `workspace-write` sandbox keeps `.git` read-only, so a commit there fails until it runs outside
 the sandbox; the rules tell the agent to ask for that and never to skip the hooks. This has not
@@ -84,7 +95,11 @@ been run with Codex yet.
 - **Per-test comparison is pytest only.** Other test runners, and every lint and type check,
   pass or fail as a whole. A pip project whose environment imports the working tree can make the
   `HEAD` run look like the working tree; uv, poetry and the JavaScript lockfiles get their own
-  environment per checkout.
+  environment per checkout, unless `lean-harness.setup` links your venv there.
+- **A work-branch commit runs only changed pytest files.** A test that pytest starts some other
+  way, such as `node --test x.test.mjs` called from `tests/test_x.py`, does not run when only
+  `x.test.mjs` changes. It runs when the branch lands or the protected branch moves; in a
+  branch-and-pull-request flow, run it yourself before you push.
 - **Only one command per kind.** Like `hm check`, a second test command in CI is not run.
   Commands that are not a known tool (`make test`, `npm test`) need `lean-harness.check`, and
   then run only on the protected branch and when a branch lands.

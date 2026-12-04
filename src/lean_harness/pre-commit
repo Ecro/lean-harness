@@ -193,28 +193,6 @@ def missing_why(exe):
             "here the same way (for a venv, e.g. `uv venv .venv` and install what CI installs), "
             "or name the command with `git config --add lean-harness.check \"<command>\"`.")
 
-def borrow_venv(cmd, dest):
-    """A fresh checkout of HEAD lacks git-ignored files, so CI's `.venv/bin/pytest` is not there.
-    Link this checkout's venv into it, but only a plain one: a venv with an editable install
-    imports this checkout's code, so HEAD's tests would run the change they are compared with."""
-    exe = tool_path(cmd)
-    if not exe or missing(cmd):
-        return
-    root = Path(top, exe).parent
-    while root != Path(top) and not (root / "pyvenv.cfg").exists():
-        root = root.parent
-    if root == Path(top) or Path(top) not in root.parents:
-        return
-    for f in [*root.glob("lib*/python*/site-packages/*.pth"),
-              *root.glob("lib*/python*/site-packages/*.dist-info/direct_url.json")]:
-        text = f.read_text("utf-8", "replace")
-        if top in text or '"editable": true' in text:
-            return
-    link = Path(dest, root.relative_to(top))
-    if not os.path.lexists(link):
-        link.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(root, link)
-
 def is_pytest(cmd):
     kind, i = tool(cmd)
     return kind == "test" and shlex.split(cmd)[i].rsplit("/", 1)[-1] == "pytest"
@@ -385,14 +363,10 @@ if not all_checks:
           "Name them with `git config --add lean-harness.check \"<command>\"`.")
 branch = git("symbolic-ref", "--short", "-q", "HEAD", cwd=top)
 full = branch in protected()
-# On a work branch: lint, format and type checks, plus the pytest files this commit adds or changes,
-# and those that name a changed non-Python test file or fixture (`x.test.mjs` that a test runs by node).
-staged = [] if full else git("diff", "--cached", "--name-only", "--diff-filter=AM", "HEAD", cwd=top).splitlines()
-names = [os.path.basename(f) for f in staged if not f.endswith(".py") and "test" in f]
-named = git("grep", "-l", "-F", *[a for n in names for a in ("-e", n)], "--", "*.py",
-            cwd=top).splitlines() if names else []
-changed = sorted({f for f in staged + named if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f)
-                  and os.path.isfile(os.path.join(top, f))})
+# On a work branch: lint, format and type checks, plus the pytest files this commit adds or changes.
+changed = [] if full else sorted(
+    f for f in git("diff", "--cached", "--name-only", "--diff-filter=AM", "HEAD", cwd=top).splitlines()
+    if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f) and os.path.isfile(os.path.join(top, f)))
 selected = [c for c in all_checks if full or runs_on_every_branch(c) or (changed and is_pytest(c))]
 head_tree = git("rev-parse", "--verify", "-q", "HEAD^{tree}", cwd=top)
 base = records().get(head_tree, {}).get("failed", {})
@@ -411,9 +385,6 @@ class Head:
                               env=env, capture_output=True).returncode != 0:
                 block("could not check out HEAD to compare against")
             setup = setup_cmd()
-            if not setup:  # a setup command makes HEAD's own tools; never let it write into ours
-                for c in all_checks:
-                    borrow_venv(c, self.dir)
             if setup:
                 p = sh(self.dir, setup)
                 log(step="setup", rc=p.returncode)
@@ -428,7 +399,8 @@ class Head:
         if exe and not os.path.exists(os.path.join(where, exe)):
             block(f"the checkout of HEAD has no `{exe}` to compare against (git-ignored files are "
                   "not checked out). Name a command that makes it there with "
-                  "`git config lean-harness.setup \"<command>\"`.")
+                  "`git config lean-harness.setup \"<command>\"`; the README shows one that links "
+                  "your venv.")
         return where
     def close(self):
         if self.dir:

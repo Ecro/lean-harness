@@ -1,6 +1,6 @@
 [project]
 name = "lean-harness"
-version = "0.3.4"
+version = "0.3.5"
 description = "A few working rules for coding agents plus a git hook that blocks commits that break tests"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -231,7 +231,7 @@ FAKE_VENV_PYTEST = (
 )
 
 
-def _venv_with_failing_test(repo: Path, site: dict[str, str] | None = None) -> None:
+def _venv_with_failing_test(repo: Path) -> None:
     """A test that already fails at HEAD, and CI's git-ignored `.venv/bin/pytest`."""
     (repo / ".gitignore").write_text(".venv/\n")
     (repo / "test_bad.py").write_text("def test_x():\n    assert 0\n")
@@ -242,18 +242,22 @@ def _venv_with_failing_test(repo: Path, site: dict[str, str] | None = None) -> N
     (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
     (venv / "bin" / "pytest").write_text(FAKE_VENV_PYTEST.format(python=sys.executable))
     (venv / "bin" / "pytest").chmod(0o755)
-    packages = venv / "lib" / "python3.12" / "site-packages"
-    packages.mkdir(parents=True)
-    for name, text in (site or {}).items():
-        (packages / name).parent.mkdir(parents=True, exist_ok=True)
-        (packages / name).write_text(text)
 
 
-def test_a_ci_venv_tool_also_runs_the_checkout_of_head(repo: Path, tmp_path: Path) -> None:
-    # CI makes `.venv` in an earlier step and runs `.venv/bin/pytest`. The checkout of HEAD that
-    # the gate compares against has no git-ignored `.venv`; 0.3.2 ran the tool there, got exit
-    # 127 and blocked every commit whose failing tests also failed at HEAD.
+LINK_VENV = next(  # the README's own line, so an edit there is tested
+    line.strip().split("lean-harness.setup ", 1)[1].strip("'")
+    for line in (Path(__file__).parents[1] / "README.md").read_text().splitlines()
+    if line.strip().startswith("git config lean-harness.setup 'ln -s")
+)
+
+
+def test_the_readme_setup_links_a_ci_venv_into_the_checkout_of_head(
+    repo: Path, tmp_path: Path
+) -> None:
+    # CI makes `.venv` in an earlier step and runs `.venv/bin/pytest`; HEAD's checkout has no
+    # git-ignored `.venv`. The README's setup line links ours; the hook itself never does.
     _venv_with_failing_test(repo)
+    git(repo, "config", "lean-harness.setup", LINK_VENV)
     env = _gate(repo, tmp_path, ".venv/bin/pytest tests -q")
     git(repo, "checkout", "-q", "-b", "work")
     p = _commit(repo, env, "test_bad.py", "def test_x():\n    assert 0  # still\n")
@@ -262,34 +266,17 @@ def test_a_ci_venv_tool_also_runs_the_checkout_of_head(repo: Path, tmp_path: Pat
     assert (repo / ".venv" / "bin" / "pytest").exists()  # removing HEAD's checkout left ours
 
 
-@pytest.mark.parametrize(
-    "site",
-    [
-        {"_pkg.pth": "{top}/src\n"},  # pip install -e . : HEAD's tests would import our code
-        {"pkg-1.0.dist-info/direct_url.json": '{{"dir_info": {{"editable": true}}}}'},
-    ],
-)
-def test_a_venv_with_our_code_in_it_is_not_borrowed(repo: Path, tmp_path: Path, site: dict) -> None:
-    _venv_with_failing_test(repo, {k: v.format(top=repo) for k, v in site.items()})
+def test_a_ci_venv_tool_missing_at_head_blocks_with_the_setup_pointer(
+    repo: Path, tmp_path: Path
+) -> None:
+    # Without a setup command the tool exits 127 at HEAD; that is no result, so the gate blocks.
+    _venv_with_failing_test(repo)
     env = _gate(repo, tmp_path, ".venv/bin/pytest -q")
     git(repo, "checkout", "-q", "-b", "work")
     p = _commit(repo, env, "test_bad.py", "def test_x():\n    assert 0  # still\n")
     assert p.returncode != 0
-    assert (
-        "checkout of HEAD has no `.venv/bin/pytest`" in p.stderr
-        and "lean-harness.setup" in p.stderr
-    )
-
-
-def test_a_setup_command_makes_heads_tools_instead(repo: Path, tmp_path: Path) -> None:
-    # `npm ci` in HEAD's checkout would empty a borrowed node_modules: ours, through the link.
-    _venv_with_failing_test(repo)
-    git(repo, "config", "lean-harness.setup", "test ! -e .venv && echo fresh > made-by-setup")
-    env = _gate(repo, tmp_path, ".venv/bin/pytest -q")
-    git(repo, "checkout", "-q", "-b", "work")
-    p = _commit(repo, env, "test_bad.py", "def test_x():\n    assert 0  # still\n")
-    assert p.returncode != 0 and "checkout of HEAD has no `.venv/bin/pytest`" in p.stderr
-    assert "failed in the checkout of HEAD" not in p.stderr  # setup saw no borrowed .venv
+    assert "checkout of HEAD has no `.venv/bin/pytest`" in p.stderr
+    assert "lean-harness.setup" in p.stderr
 
 
 def test_a_lint_tool_missing_at_head_is_no_pass_for_a_regression(
@@ -328,35 +315,8 @@ def test_a_ci_tool_missing_here_blocks_with_how_to_make_it(repo: Path, tmp_path:
     assert "exit 127" not in p.stderr
 
 
-def test_a_changed_node_test_runs_the_pytest_file_that_starts_it(
-    repo: Path, tmp_path: Path
-) -> None:
-    # workdesk's tests/test_x.py runs `node --test worker/test/x.test.mjs`; 0.3.3 ran nothing when
-    # only the .mjs changed, so a broken JS test reached the protected branch unchecked.
-    (repo / "worker").mkdir()
-    (repo / "worker" / "x.test.mjs").write_text("// old\n")
-    (repo / "test_x.py").write_text('def test_x():\n    run_node_test("x.test.mjs")\n')
-    (repo / "test_other.py").write_text("def test_y():\n    pass\n")
-    git(repo, "add", ".")
-    git(repo, "commit", "-q", "--no-verify", "-m", "node test and its wrapper")
-    env = _gate(repo, tmp_path, "pytest")
-    bin_dir = tmp_path / "bin"
-    (bin_dir / "pytest").write_text(
-        f"#!{sys.executable}\nimport sys\n"
-        f"open('{tmp_path}/args', 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
-    )
-    (bin_dir / "pytest").chmod(0o755)
-    git(repo, "checkout", "-q", "-b", "work")
-    (repo / "worker" / "x.test.mjs").write_text("// new\n")
-    git(repo, "add", "worker/x.test.mjs")
-    p = git(repo, "commit", "-q", "-m", "change the node test", check=False, env=env)
-    assert p.returncode == 0, p.stderr
-    ran = (tmp_path / "args").read_text().split()
-    assert "test_x.py" in ran and "test_other.py" not in ran
-
-
 def test_a_shallow_clone_is_warned_about(repo: Path, tmp_path: Path) -> None:
-    _commit(repo, {}, "second.txt")
+    _commit(repo, os.environ.copy(), "second.txt")
     clone = tmp_path / "clone"
     git(tmp_path, "clone", "-q", "--depth", "1", f"file://{repo}", str(clone))
     env = _gate(clone, tmp_path, "pytest")
@@ -367,19 +327,3 @@ def test_a_shallow_clone_is_warned_about(repo: Path, tmp_path: Path) -> None:
     p = _commit(clone, env, "test_new.py", "def test_x():\n    pass\n")
     assert p.returncode == 0, p.stderr
     assert "a shallow clone" in p.stderr
-
-
-def test_a_helper_that_names_a_changed_fixture_is_not_run_as_a_test(
-    repo: Path, tmp_path: Path
-) -> None:
-    # Only pytest files are added: pytest exits 5 on a named file with no tests, and that blocks.
-    (repo / "tests" / "test_data").mkdir(parents=True)
-    (repo / "tests" / "test_data" / "loader.py").write_text("PATH = 'x.json'\n")
-    (repo / "tests" / "x.json").write_text("{}\n")
-    git(repo, "add", ".")
-    git(repo, "commit", "-q", "--no-verify", "-m", "fixture and a helper")
-    env = _gate(repo, tmp_path, "pytest")
-    git(repo, "checkout", "-q", "-b", "work")
-    p = _commit(repo, env, "tests/x.json", '{"a": 1}\n')
-    assert p.returncode == 0, p.stderr
-    assert "no tests" in p.stderr  # nothing to run, not a pytest exit 5
