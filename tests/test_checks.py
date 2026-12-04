@@ -222,3 +222,107 @@ def test_a_work_branch_commit_runs_the_test_files_it_changes(repo: Path, tmp_pat
     assert "pytest" not in _records(repo)[-1]["failed"]  # a partial run is no baseline
     p = _commit(repo, env, "test_bad.py", "def test_x():\n    assert 0\n")
     assert p.returncode != 0 and "test_bad.py::test_x" in p.stderr
+
+
+FAKE_VENV_PYTEST = (
+    "#!{python}\nimport sys\n"
+    "bad = [a for a in sys.argv[1:] if a.startswith('test_bad.py')]\n"
+    "print('FAILED test_bad.py::test_x - boom' if bad else '')\nsys.exit(1 if bad else 0)\n"
+)
+
+
+def _venv_with_failing_test(repo: Path, site: dict[str, str] | None = None) -> None:
+    """A test that already fails at HEAD, and CI's git-ignored `.venv/bin/pytest`."""
+    (repo / ".gitignore").write_text(".venv/\n")
+    (repo / "test_bad.py").write_text("def test_x():\n    assert 0\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "--no-verify", "-m", "a test that already fails")
+    venv = repo / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (venv / "bin" / "pytest").write_text(FAKE_VENV_PYTEST.format(python=sys.executable))
+    (venv / "bin" / "pytest").chmod(0o755)
+    packages = venv / "lib" / "python3.12" / "site-packages"
+    packages.mkdir(parents=True)
+    for name, text in (site or {}).items():
+        (packages / name).parent.mkdir(parents=True, exist_ok=True)
+        (packages / name).write_text(text)
+
+
+def test_a_ci_venv_tool_also_runs_the_checkout_of_head(repo: Path, tmp_path: Path) -> None:
+    # CI makes `.venv` in an earlier step and runs `.venv/bin/pytest`. The checkout of HEAD that
+    # the gate compares against has no git-ignored `.venv`; 0.3.2 ran the tool there, got exit
+    # 127 and blocked every commit whose failing tests also failed at HEAD.
+    _venv_with_failing_test(repo)
+    env = _gate(repo, tmp_path, ".venv/bin/pytest tests -q")
+    git(repo, "checkout", "-q", "-b", "work")
+    p = _commit(repo, env, "test_bad.py", "def test_x():\n    assert 0  # still\n")
+    assert p.returncode == 0, p.stderr
+    assert "also fail at HEAD" in p.stderr
+    assert (repo / ".venv" / "bin" / "pytest").exists()  # removing HEAD's checkout left ours
+
+
+@pytest.mark.parametrize(
+    "site",
+    [
+        {"_pkg.pth": "{top}/src\n"},  # pip install -e . : HEAD's tests would import our code
+        {"pkg-1.0.dist-info/direct_url.json": '{{"dir_info": {{"editable": true}}}}'},
+    ],
+)
+def test_a_venv_with_our_code_in_it_is_not_borrowed(repo: Path, tmp_path: Path, site: dict) -> None:
+    _venv_with_failing_test(repo, {k: v.format(top=repo) for k, v in site.items()})
+    env = _gate(repo, tmp_path, ".venv/bin/pytest -q")
+    git(repo, "checkout", "-q", "-b", "work")
+    p = _commit(repo, env, "test_bad.py", "def test_x():\n    assert 0  # still\n")
+    assert p.returncode != 0
+    assert (
+        "checkout of HEAD has no `.venv/bin/pytest`" in p.stderr
+        and "lean-harness.setup" in p.stderr
+    )
+
+
+def test_a_setup_command_makes_heads_tools_instead(repo: Path, tmp_path: Path) -> None:
+    # `npm ci` in HEAD's checkout would empty a borrowed node_modules: ours, through the link.
+    _venv_with_failing_test(repo)
+    git(repo, "config", "lean-harness.setup", "test ! -e .venv && echo fresh > made-by-setup")
+    env = _gate(repo, tmp_path, ".venv/bin/pytest -q")
+    git(repo, "checkout", "-q", "-b", "work")
+    p = _commit(repo, env, "test_bad.py", "def test_x():\n    assert 0  # still\n")
+    assert p.returncode != 0 and "checkout of HEAD has no `.venv/bin/pytest`" in p.stderr
+    assert "failed in the checkout of HEAD" not in p.stderr  # setup saw no borrowed .venv
+
+
+def test_a_lint_tool_missing_at_head_is_no_pass_for_a_regression(
+    repo: Path, tmp_path: Path
+) -> None:
+    # A missing tool exits 127 at HEAD; read as "already fails at HEAD" it let lint errors in.
+    (repo / ".gitignore").write_text("tools/bin/\n")
+    (repo / "tools").mkdir()
+    (repo / "tools" / "README").write_text("tracked\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "--no-verify", "-m", "tools")
+    (repo / "tools" / "bin").mkdir()
+    (repo / "tools" / "bin" / "lint").write_text(FAKE_RUFF.format(python=sys.executable))
+    (repo / "tools" / "bin" / "lint").chmod(0o755)
+    env = _gate(repo, tmp_path, "tools/bin/lint .")
+    p = _commit(repo, env, "lint-error")
+    assert p.returncode != 0 and "checkout of HEAD has no `tools/bin/lint`" in p.stderr
+
+
+def test_a_command_with_variables_first_names_its_tool(repo: Path) -> None:
+    git(repo, "config", "--add", "lean-harness.check", "PYTHONPATH=src/lib true")
+    git(repo, "config", "--add", "lean-harness.check", "TZ=UTC .venv/bin/pytest -q")
+    got = checks(repo)["checks"]
+    assert "missing" not in got[0]  # the variable is not the tool
+    assert got[1]["missing"] == ".venv/bin/pytest"
+
+
+def test_a_ci_tool_missing_here_blocks_with_how_to_make_it(repo: Path, tmp_path: Path) -> None:
+    env = _gate(repo, tmp_path, ".venv/bin/pytest tests -q")
+    assert checks(repo)["checks"][0]["missing"] == ".venv/bin/pytest"
+    assert any("! .venv/bin/pytest" in line for line in cli.describe(repo))
+    git(repo, "checkout", "-q", "-b", "work")
+    p = _commit(repo, env, "test_ok.py", "def test_x():\n    pass\n")
+    assert p.returncode != 0
+    assert "`.venv/bin/pytest` is not in this checkout" in p.stderr
+    assert "exit 127" not in p.stderr

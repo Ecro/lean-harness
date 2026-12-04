@@ -173,6 +173,48 @@ def setup_cmd():
 def runs_on_every_branch(cmd):
     return tool(cmd)[0] in ("lint", "format", "type")
 
+def tool_path(cmd):
+    """A check that starts with a relative path (CI's `.venv/bin/pytest`) runs a tool that an
+    earlier CI step made. That path, else None."""
+    try:
+        t = [a for a in shlex.split(cmd) if not re.match(r"^\w+=", a)]  # `FOO=1 .venv/bin/pytest`
+    except ValueError:
+        return None
+    exe = t[0] if t else ""
+    return exe if "/" in exe and not os.path.isabs(exe) else None
+
+def missing(cmd):
+    """The tool a check runs when it is not in this checkout, else None."""
+    exe = tool_path(cmd)
+    return exe if exe and not os.path.exists(os.path.join(top, exe)) else None
+
+def missing_why(exe):
+    return (f"`{exe}` is not in this checkout: a CI step makes it before the check runs. Make it "
+            "here the same way (for a venv, e.g. `uv venv .venv` and install what CI installs), "
+            "or name the command with `git config --add lean-harness.check \"<command>\"`.")
+
+def borrow_venv(cmd, dest):
+    """A fresh checkout of HEAD lacks git-ignored files, so CI's `.venv/bin/pytest` is not there.
+    Link this checkout's venv into it, but only a plain one: a venv with an editable install
+    imports this checkout's code, so HEAD's tests would run the change they are compared with."""
+    exe = tool_path(cmd)
+    if not exe or missing(cmd):
+        return
+    root = Path(top, exe).parent
+    while root != Path(top) and not (root / "pyvenv.cfg").exists():
+        root = root.parent
+    if root == Path(top) or Path(top) not in root.parents:
+        return
+    for f in [*root.glob("lib*/python*/site-packages/*.pth"),
+              *root.glob("lib*/python*/site-packages/*.dist-info/direct_url.json")]:
+        text = f.read_text("utf-8", "replace")
+        if top in text or '"editable": true' in text:
+            return
+    link = Path(dest, root.relative_to(top))
+    if not os.path.lexists(link):
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(root, link)
+
 def is_pytest(cmd):
     kind, i = tool(cmd)
     return kind == "test" and shlex.split(cmd)[i].rsplit("/", 1)[-1] == "pytest"
@@ -182,7 +224,8 @@ if sys.argv[1:2] == ["checks"]:  # what `lean-harness init` shows
     print(json.dumps({"source": source, "setup": setup_cmd(), "checks": [
         {"cmd": c, "kind": tool(c)[0] or "other", "runs": "every commit" if runs_on_every_branch(c)
          else "changed test files on every commit, all on the protected branch and when a branch "
-         "lands" if is_pytest(c) else "on the protected branch and when a branch lands"}
+         "lands" if is_pytest(c) else "on the protected branch and when a branch lands",
+         **({"missing": missing(c)} if missing(c) else {})}
         for c in cmds]}))
     sys.exit(0)
 
@@ -364,12 +407,25 @@ class Head:
                               env=env, capture_output=True).returncode != 0:
                 block("could not check out HEAD to compare against")
             setup = setup_cmd()
+            if not setup:  # a setup command makes HEAD's own tools; never let it write into ours
+                for c in all_checks:
+                    borrow_venv(c, self.dir)
             if setup:
                 p = sh(self.dir, setup)
                 log(step="setup", rc=p.returncode)
                 if p.returncode:
                     block(f"`{setup}` failed in the checkout of HEAD:\n{(p.stdout + p.stderr)[-600:]}")
         return self.dir
+    def run_here(self, cmd):
+        """HEAD's checkout, after making sure it has the check's tool: running a missing tool
+        there exits 127, which would pass for a failure at HEAD and let a regression through."""
+        where = self.get()
+        exe = tool_path(cmd)
+        if exe and not os.path.exists(os.path.join(where, exe)):
+            block(f"the checkout of HEAD has no `{exe}` to compare against (git-ignored files are "
+                  "not checked out). Name a command that makes it there with "
+                  "`git config lean-harness.setup \"<command>\"`.")
+        return where
     def close(self):
         if self.dir:
             subprocess.run(["git", "worktree", "remove", "--force", self.dir], cwd=top, env=env,
@@ -396,7 +452,7 @@ def check_pytest(cmd, head):
     if cmd in base and isinstance(base[cmd], list) and full:
         before = set(base[cmd])
     else:
-        where = head.get()
+        where = head.run_here(cmd)
         exists = sorted(i for i in again if os.path.exists(os.path.join(where, i.split("::")[0])))
         before = set()
         if exists:
@@ -420,7 +476,7 @@ def check_command(cmd, head):
     if cmd in base and isinstance(base[cmd], bool):
         before = base[cmd]
     else:
-        q = sh(head.get(), cmd)
+        q = sh(head.run_here(cmd), cmd)
         log(step="head", check=cmd, rc=q.returncode)
         before = q.returncode != 0
         with open(TESTED, "a") as f:  # HEAD's result, so the next commit need not check it out
@@ -445,6 +501,9 @@ with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
              + (f"tests in {len(changed)} changed file(s) only" if changed else "no tests")
              + "; the full suite runs when it lands)") + "...",
           file=sys.stderr, flush=True)
+    gone = [missing(c) for c in selected if missing(c)]
+    if gone:
+        block(missing_why(gone[0]))
     head = Head()
     try:
         for cmd in selected:
