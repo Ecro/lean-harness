@@ -385,10 +385,14 @@ if not all_checks:
           "Name them with `git config --add lean-harness.check \"<command>\"`.")
 branch = git("symbolic-ref", "--short", "-q", "HEAD", cwd=top)
 full = branch in protected()
-# On a work branch: lint, format and type checks, plus the pytest files this commit adds or changes.
-changed = [] if full else sorted(
-    f for f in git("diff", "--cached", "--name-only", "--diff-filter=AM", "HEAD", cwd=top).splitlines()
-    if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f) and os.path.isfile(os.path.join(top, f)))
+# On a work branch: lint, format and type checks, plus the pytest files this commit adds or changes,
+# and those that name a changed non-Python test file or fixture (`x.test.mjs` that a test runs by node).
+staged = [] if full else git("diff", "--cached", "--name-only", "--diff-filter=AM", "HEAD", cwd=top).splitlines()
+names = [os.path.basename(f) for f in staged if not f.endswith(".py") and "test" in f]
+named = git("grep", "-l", "-F", *[a for n in names for a in ("-e", n)], "--", "*.py",
+            cwd=top).splitlines() if names else []
+changed = sorted({f for f in staged + named if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f)
+                  and os.path.isfile(os.path.join(top, f))})
 selected = [c for c in all_checks if full or runs_on_every_branch(c) or (changed and is_pytest(c))]
 head_tree = git("rev-parse", "--verify", "-q", "HEAD^{tree}", cwd=top)
 base = records().get(head_tree, {}).get("failed", {})
@@ -495,6 +499,9 @@ with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
         print("[pre-commit] another commit's checks are running; waiting for them...",
               file=sys.stderr, flush=True)
         fcntl.flock(lock, fcntl.LOCK_EX)
+    if git("rev-parse", "--is-shallow-repository", cwd=top) == "true":
+        print("[pre-commit] warning: a shallow clone; tests that read older commits fail at HEAD too, "
+              "so their regressions pass. Run `git fetch --unshallow`.", file=sys.stderr, flush=True)
     print(f"[pre-commit] running {len(selected)} check(s) from {source} on the working tree"
           + (" (the full test suite can take minutes)" if full else
              f" (branch {branch or '(detached)'}: "
