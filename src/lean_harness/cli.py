@@ -98,7 +98,13 @@ def init(repo: Path) -> list[str]:
 def describe(top: Path) -> list[str]:
     found = _checks(top)
     out = [f"checks, from {found['source']}:"]
-    out += [f"  {c['kind']:6} {c['cmd']}  ({c['runs']})" for c in found["checks"]]
+    for c in found["checks"]:
+        out.append(f"  {c['kind']:6} {c['cmd']}  ({c['runs']})")
+        if c.get("missing"):
+            out.append(
+                f"         ! {c['missing']} is not in this checkout yet: CI makes it in an "
+                "earlier step. Make it here too, or the gate blocks every commit that runs it."
+            )
     if found["setup"]:
         out.append(f"  prepares a checkout of HEAD with: {found['setup']}")
     return out

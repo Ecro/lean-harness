@@ -36,6 +36,12 @@ results were the same.
   first failure. Every `tests/<file>.py::<test>` that a spec line added in this commit names, or
   that existed at `HEAD`, must still be defined. Hooks that run at the same time take turns.
   Each run is logged to `.git/lean-harness.log`.
+  A check that runs a tool a CI step makes first, such as `.venv/bin/pytest`, needs that tool
+  in your checkout too: `init` marks it with `!` when it is missing, and the gate blocks with
+  that reason instead of a failed run. The checkout of `HEAD` links your venv when it is a plain
+  one (no editable install of your code, no setup command); otherwise `lean-harness.setup` must
+  make the tool there, and the gate blocks until it does rather than read a missing tool as a
+  failure at `HEAD`.
 - **A landing gate** in `.git/hooks/reference-transaction`. The branch that was checked out at
   `init` (`git config lean-harness.branch`) only moves to a tree that passed every check, to an
   older commit, or to a commit already on a remote. So a commit made with `--no-verify`, a
