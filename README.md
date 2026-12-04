@@ -24,7 +24,8 @@ results were the same.
   gets `uv run pytest`. `git config --add lean-harness.check "<command>"` replaces the list.
   - On the protected branch, and when a branch lands, every check runs on the working tree.
   - On a work branch, the lint, format and type checks run, plus pytest on the test files the
-    commit adds or changes.
+    commit adds or changes and on those that name a changed non-Python test file or fixture. A
+    shallow clone gets a warning: tests that read older commits fail at `HEAD` too there.
   A commit is blocked when a check that passes at `HEAD` fails now. pytest is compared test by
   test: a failing test runs again (a pass drops it as flaky), then at `HEAD`. Other commands
   pass or fail as a whole, so a check that already fails at `HEAD` guards nothing until it

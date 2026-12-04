@@ -326,3 +326,60 @@ def test_a_ci_tool_missing_here_blocks_with_how_to_make_it(repo: Path, tmp_path:
     assert p.returncode != 0
     assert "`.venv/bin/pytest` is not in this checkout" in p.stderr
     assert "exit 127" not in p.stderr
+
+
+def test_a_changed_node_test_runs_the_pytest_file_that_starts_it(
+    repo: Path, tmp_path: Path
+) -> None:
+    # workdesk's tests/test_x.py runs `node --test worker/test/x.test.mjs`; 0.3.3 ran nothing when
+    # only the .mjs changed, so a broken JS test reached the protected branch unchecked.
+    (repo / "worker").mkdir()
+    (repo / "worker" / "x.test.mjs").write_text("// old\n")
+    (repo / "test_x.py").write_text('def test_x():\n    run_node_test("x.test.mjs")\n')
+    (repo / "test_other.py").write_text("def test_y():\n    pass\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "--no-verify", "-m", "node test and its wrapper")
+    env = _gate(repo, tmp_path, "pytest")
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "pytest").write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        f"open('{tmp_path}/args', 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+    )
+    (bin_dir / "pytest").chmod(0o755)
+    git(repo, "checkout", "-q", "-b", "work")
+    (repo / "worker" / "x.test.mjs").write_text("// new\n")
+    git(repo, "add", "worker/x.test.mjs")
+    p = git(repo, "commit", "-q", "-m", "change the node test", check=False, env=env)
+    assert p.returncode == 0, p.stderr
+    ran = (tmp_path / "args").read_text().split()
+    assert "test_x.py" in ran and "test_other.py" not in ran
+
+
+def test_a_shallow_clone_is_warned_about(repo: Path, tmp_path: Path) -> None:
+    _commit(repo, {}, "second.txt")
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", "--depth", "1", f"file://{repo}", str(clone))
+    env = _gate(clone, tmp_path, "pytest")
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "pytest").write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
+    (bin_dir / "pytest").chmod(0o755)
+    git(clone, "checkout", "-q", "-b", "work")
+    p = _commit(clone, env, "test_new.py", "def test_x():\n    pass\n")
+    assert p.returncode == 0, p.stderr
+    assert "a shallow clone" in p.stderr
+
+
+def test_a_helper_that_names_a_changed_fixture_is_not_run_as_a_test(
+    repo: Path, tmp_path: Path
+) -> None:
+    # Only pytest files are added: pytest exits 5 on a named file with no tests, and that blocks.
+    (repo / "tests" / "test_data").mkdir(parents=True)
+    (repo / "tests" / "test_data" / "loader.py").write_text("PATH = 'x.json'\n")
+    (repo / "tests" / "x.json").write_text("{}\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "--no-verify", "-m", "fixture and a helper")
+    env = _gate(repo, tmp_path, "pytest")
+    git(repo, "checkout", "-q", "-b", "work")
+    p = _commit(repo, env, "tests/x.json", '{"a": 1}\n')
+    assert p.returncode == 0, p.stderr
+    assert "no tests" in p.stderr  # nothing to run, not a pytest exit 5
