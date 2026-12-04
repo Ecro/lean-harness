@@ -99,10 +99,12 @@ been run with Codex yet.
   pass or fail as a whole. A pip project whose environment imports the working tree can make the
   `HEAD` run look like the working tree; uv, poetry and the JavaScript lockfiles get their own
   environment per checkout, unless `lean-harness.setup` links your venv there.
-- **A work-branch commit runs only changed pytest files.** A test that pytest starts some other
-  way, such as `node --test x.test.mjs` called from `tests/test_x.py`, does not run when only
-  `x.test.mjs` changes. It runs when the branch lands or the protected branch moves; in a
-  branch-and-pull-request flow, run it yourself before you push.
+- **A work-branch commit runs only changed pytest files.** A change to source alone runs no
+  test, and neither does a change to a test that pytest starts some other way (`node --test
+  x.test.mjs` from `tests/test_x.py`). Everything runs when the branch lands or the protected
+  branch moves. A branch-and-pull-request flow (a cloud session) never lands, so the rules tell
+  the agent to run every check once before it opens the pull request; that is a rule, not a
+  check. Found on workdesk: a deliberately broken `core/purge.py` passed a commit with 0 tests.
 - **Only one command per kind.** Like `hm check`, a second test command in CI is not run.
   Commands that are not a known tool (`make test`, `npm test`) need `lean-harness.check`, and
   then run only on the protected branch and when a branch lands.
