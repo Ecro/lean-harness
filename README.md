@@ -16,7 +16,7 @@ results were the same.
   is written until you approve), keeping
   lessons in `NOTES.md`, keeping decisions with their reasons in a living spec per area in
   `specs/<area>.md` that names the test for each behaviour, fixing issues against that spec,
-  writing tests, one reviewer subagent, working in the shared checkout, landing a work branch with `git land` (or a pull request where the environment asks for one), committing only your
+  writing tests, one reviewer subagent, working in the shared checkout, landing a work branch with `git land` (or a pull request where the environment asks for one) after asking "Merge now?" as a choice at the end, committing only your
   own files, and ending with a summary of what behaves differently, which of your beliefs
   about the code no longer hold, assumptions, new risks and what is not verified. A file that does not exist yet and that git ignores is not created: it
   would reach no worktree or clone, but your own tests might read it.
@@ -116,8 +116,8 @@ been run with Codex yet.
 - **`git commit --no-verify` skips the gate on a side branch.** The landing gate stops that
   commit at the protected branch. Editing files under `.git` by hand is not stopped.
 - **Landing is a rule.** In a measured run with `claude -w` (0.2), neither session merged its
-  branch back. `git land` makes it one command and the rules tell the agent to run it, but this
-  has not been measured yet. Sessions that share one checkout gave 0 new regressions in three
+  branch back. `git land` makes it one command and the rules tell the agent to run it once you answer yes
+  to a "Merge now?" choice after the summary, but this has not been measured yet. Sessions that share one checkout gave 0 new regressions in three
   runs, because the gate tests the combined tree.
 - **What harness-maker made is not made here.** There are no SPEC, REVIEW or IRR documents,
   and approval, review and test-first order are rules, not checks.
@@ -179,6 +179,10 @@ lines change. 0.3.6 asks for plain words in the order why, before and after, unc
 irreversible, drops the spec lines, and asks the decisions and then approval with the host's
 multiple-choice tool. This has not been measured yet; the saga bench runs `claude -p`, which has no
 such tool, so it would measure only the numbered-options fallback.
+
+0.3.7 no longer lands or merges on its own: after the summary the agent asks "Merge now?" as a
+choice and merges only on yes. A headless run that ends at the summary therefore does not land;
+the bench's simulated owner has to answer that question.
 
 The gate's two earlier versions let regressions through when the test runner crashed or stopped
 early. Both cases are now in `tests/test_gate.py`.
