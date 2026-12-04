@@ -9,8 +9,11 @@ results were the same.
 - **A rules block** in `CLAUDE.md` (Claude Code) and `AGENTS.md` (Codex), between
   `<!-- lean-harness:begin -->` and `<!-- lean-harness:end -->`. Your own text outside the block
   is kept. The rules cover asking before guessing, getting the plan approved (the plan starts
-  with a change card of at most 8 lines: what behaves differently, what stays the same, the
-  decisions needed, marking the ones hard to undo, and no code until you approve), keeping
+  with a change card of at most 6 lines in your words, not code names: why, what you will see
+  differently, what stays the same, what was assumed for you and what cannot be undone; then
+  each decision, and after them the approval, is asked with the host's multiple-choice tool,
+  such as AskUserQuestion, recommended option first, or as numbered options without one; no code
+  is written until you approve), keeping
   lessons in `NOTES.md`, keeping decisions with their reasons in a living spec per area in
   `specs/<area>.md` that names the test for each behaviour, fixing issues against that spec,
   writing tests, one reviewer subagent, working in the shared checkout, landing a work branch with `git land` (or a pull request where the environment asks for one), committing only your
@@ -167,6 +170,13 @@ which the agent made alone. Two saga runs each, same day:
 
 A summary that listed only the agent's own decisions scored 0.70 and 0.80: the quiz reader sees only
 the agent's messages, so it could not tell which decisions the owner had approved.
+
+On real use (0.3.5), the card was hard to read: the agent used the rule's categories as labels,
+filled them with code names, hid an assumption under "decisions: none" and listed which spec
+lines change. 0.3.6 asks for plain words in the order why, before and after, unchanged, assumed,
+irreversible, drops the spec lines, and asks the decisions and then approval with the host's
+multiple-choice tool. This has not been measured yet; the saga bench runs `claude -p`, which has no
+such tool, so it would measure only the numbered-options fallback.
 
 The gate's two earlier versions let regressions through when the test runner crashed or stopped
 early. Both cases are now in `tests/test_gate.py`.
