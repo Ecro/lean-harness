@@ -19,6 +19,7 @@ n = int(open(os.environ["FAKE_COUNT"]).read() or 0)
 open(os.environ["FAKE_COUNT"], "w").write(str(n + 1))
 step = plan[n]
 open(os.environ["FAKE_ARGS"], "a").write(" ".join(sys.argv[1:]) + "\\n")
+open(os.environ["FAKE_ARGS"] + ".cwd", "a").write(os.getcwd() + "\\n")
 sys.stdout.write(step["out"])
 sys.exit(step["rc"])
 """
@@ -31,6 +32,7 @@ def _commit(
     uv_lock: str = "",
     args: str | None = None,
     files: dict[str, str] | None = None,
+    untracked: dict[str, str] | None = None,
 ) -> tuple[int, str, list[dict]]:
     repo = tmp_path / "repo"
     (repo / "tests").mkdir(parents=True)
@@ -61,6 +63,9 @@ def _commit(
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text)
         subprocess.run([*GIT, "add", rel], cwd=repo, check=True)
+    for rel, text in (untracked or {}).items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
     p = subprocess.run(
         [*GIT, "commit", "-q", "-m", "change"],
         cwd=repo,
@@ -167,3 +172,40 @@ def test_removing_a_test_the_spec_names_blocks(tmp_path: Path) -> None:
     (repo / "specs" / "a.md").write_text("- `tests/test_a.py::test_x`\n")
     rc, err, _ = _commit(tmp_path, [], files={"tests/test_a.py": "def test_y():\n    pass\n"})
     assert rc != 0 and "tests/test_a.py::test_x" in err
+
+
+def _cwds(tmp_path: Path) -> list[str]:
+    return (tmp_path / "args.cwd").read_text().splitlines()
+
+
+def test_checks_run_on_the_staged_files_when_the_tree_holds_more(tmp_path: Path) -> None:
+    """Saga ledger and replay SU (2026-12-05): two sessions shared one checkout; the hook tested
+    the whole working tree, so each one's unfinished work blocked the other's commit, and a later
+    session moved the blocked work aside and lost it. Only what is committed is tested now."""
+    repo = tmp_path / "repo"
+    rc, err, _ = _commit(
+        tmp_path, [step(0, ".\n")], files={"uv.lock": ""}, untracked={"theirs.py": "half done\n"}
+    )
+    assert rc == 0, err
+    (cwd,) = _cwds(tmp_path)
+    assert Path(cwd) != repo and "the staged files" in err
+    assert not (repo / ".git" / "worktrees").exists() or not any(
+        (repo / ".git" / "worktrees").iterdir()
+    ), "the temporary checkout is removed"
+
+
+def test_checks_run_in_place_when_the_tree_is_the_commit(tmp_path: Path) -> None:
+    rc, err, _ = _commit(tmp_path, [step(0, ".\n")], files={"uv.lock": ""})
+    assert rc == 0, err
+    assert _cwds(tmp_path) == [str(tmp_path / "repo")]
+
+
+def test_a_spec_change_left_unstaged_does_not_block(tmp_path: Path) -> None:
+    """Another session's spec line naming a test it has not written yet is not in this commit."""
+    rc, err, _ = _commit(
+        tmp_path,
+        [step(0, ".\n")],
+        files={"uv.lock": ""},
+        untracked={"specs/theirs.md": "- `tests/test_a.py::test_not_yet`\n"},
+    )
+    assert rc == 0, err

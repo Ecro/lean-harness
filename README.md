@@ -25,7 +25,10 @@ results were the same.
   `.github/workflows` files that run on push or pull request, one per kind, the same choice
   `hm check` makes (Python, JavaScript/TypeScript, Go and Rust tools). A uv project without CI
   gets `uv run pytest`. `git config --add lean-harness.check "<command>"` replaces the list.
-  - On the protected branch, and when a branch lands, every check runs on the working tree.
+  - On the protected branch, and when a branch lands, every check runs.
+  - The checks run on the files being committed: when the working tree holds more (another
+    session's uncommitted work), they run on a temporary checkout of the staged files, which
+    costs a fresh environment per commit.
   - On a work branch, the lint, format and type checks run, plus pytest on the test files the
     commit adds or changes.
   A shallow clone gets a warning on every commit: tests that read older commits fail at `HEAD`
@@ -108,8 +111,8 @@ been run with Codex yet.
 - **Only one command per kind.** Like `hm check`, a second test command in CI is not run.
   Commands that are not a known tool (`make test`, `npm test`) need `lean-harness.check`, and
   then run only on the protected branch and when a branch lands.
-- **The gate checks the whole working tree.** A failure in another session's uncommitted change
-  also blocks your commit. The hook's message says so.
+- **A check whose tool is CI-made** (`.venv/bin/pytest`) runs on the working tree even when other
+  uncommitted work is there, since the staged checkout has no such tool; the hook says so.
 - **The full suite runs per commit on the protected branch and per landing.** On
   harness-maker that is about 10 minutes. A work-branch commit there took 2 to 45 seconds
   (ruff, mypy and the changed test file; 45 s when `HEAD` had no record and was checked out).
@@ -192,6 +195,12 @@ show as ambiguous: ask who reads a file format, API or output before changing it
 guess about it as fact; when no one can say, leave it unchanged. A bench check also showed
 the agent coding after the owner answered its decisions with "use your judgment", without asking
 for plan approval; the approval sentence now says answers to the decisions are not approval.
+
+The same check found the gate testing the whole working tree. Two sessions sharing one checkout
+then blocked each other's commits with their unfinished work, nothing landed, and a later session
+moved the blocked work aside and lost it (ledger saga and the sqlite-utils replay). The gate now
+runs the checks on a temporary checkout of the staged files whenever the working tree holds more
+than the commit, and the rules say another session's uncommitted work cannot block yours.
 
 The gate's two earlier versions let regressions through when the test runner crashed or stopped
 early. Both cases are now in `tests/test_gate.py`.
