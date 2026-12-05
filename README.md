@@ -202,6 +202,9 @@ for plan approval, and coding after "add X before you go ahead, otherwise it's f
 sentence now says answers to the decisions are not approval and a yes with a condition is asked again.
 In a worktree run the agent also settled "may a split have one part?" by itself, with no question and
 no line on the card; the card's assumption line now covers every choice the request leaves open.
+In worktree runs the agent reported a test that fails before any change (it reads the machine's time
+zone, or an environment variable) as "unrelated" for several sessions before writing the lesson, so
+later sessions met it again; the lesson rule now names that case and says to write it at once.
 
 The same check found the gate testing the whole working tree. Two sessions sharing one checkout
 then blocked each other's commits with their unfinished work, nothing landed, and a later session
