@@ -37,6 +37,7 @@ def _commit(
     files: dict[str, str] | None = None,
     untracked: dict[str, str] | None = None,
     check: str | None = None,
+    branch: str | None = None,
 ) -> tuple[int, str, list[dict]]:
     repo = tmp_path / "repo"
     (repo / "tests").mkdir(parents=True)
@@ -44,6 +45,8 @@ def _commit(
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     subprocess.run([*GIT, "add", "."], cwd=repo, check=True)
     subprocess.run([*GIT, "commit", "-q", "-m", "base"], cwd=repo, check=True)
+    if branch is not None:
+        subprocess.run(["git", "checkout", "-q", "-b", branch], cwd=repo, check=True)
     (repo / "uv.lock").write_text(uv_lock)
     if args is not None:
         subprocess.run(["git", "config", "lean-harness.pytest-args", args], cwd=repo, check=True)
@@ -238,3 +241,68 @@ def test_coverage_options_are_dropped_from_the_full_run(tmp_path: Path) -> None:
     assert rc == 0, err
     run = (tmp_path / "args").read_text().splitlines()[0]
     assert "cov" not in run and "c.xml" not in run and " -v " in run
+
+
+PYPROJECT = "[tool.pytest.ini_options]\naddopts = ['-q']\n"
+
+
+@pytest.mark.parametrize(
+    ("config", "check", "fixture_runs"),
+    [
+        ({}, "uv run pytest tests", False),  # CI names its test folder
+        ({}, "uv run pytest ./tests/", False),
+        ({}, "uv run pytest tests/test_b.py::test_b", False),
+        ({}, "uv run pytest -q tests 2>&1 | tee suites", False),
+        (
+            {"pyproject.toml": PYPROJECT + 'testpaths = [\n  "tests",  # see [docs]\n  "x",\n]\n'},
+            None,
+            False,
+        ),
+        ({"pyproject.toml": PYPROJECT + 'testpaths = "tests"\n'}, None, False),
+        ({"pytest.ini": "[pytest]\ntestpaths =\n    tests\n    other\n"}, None, False),
+        ({"pytest.ini": "[pytest]\ntestpaths = t*\n"}, None, False),  # a glob
+        # an option's value is not a test path
+        (
+            {"pyproject.toml": PYPROJECT + 'testpaths = ["tests"]\n', "src/x.py": ""},
+            "uv run pytest --cov src",
+            False,
+        ),
+        # pytest takes the first config file that has a pytest section, even without testpaths
+        ({"pyproject.toml": PYPROJECT, "tox.ini": "[pytest]\ntestpaths = old\n"}, None, True),
+        ({"pytest.ini": "", "setup.cfg": "[tool:pytest]\ntestpaths = old\n"}, None, True),
+    ],
+)
+def test_a_changed_fixture_test_outside_the_tests_is_not_run(
+    tmp_path: Path, config: dict[str, str], check: str | None, fixture_runs: bool
+) -> None:
+    # harness-eval: a saga fixture's own test file (suites/.../test_s5.py) was passed to pytest,
+    # which CI never collects, and the collection error blocked the commit.
+    rc, err, _ = _commit(
+        tmp_path,
+        [step(0, ".\n")],
+        uv_lock='name = "pytest"\n',
+        files={
+            **config,
+            "suites/s/hidden/test_s5.py": "import missing_module\n",
+            "tests/test_b.py": "def test_b():\n    pass\n",
+        },
+        check=check,
+        branch="work",
+    )
+    assert rc == 0, err
+    ran = (tmp_path / "args").read_text()
+    assert "tests/test_b.py" in ran
+    assert ("suites/" in ran) is fixture_runs
+
+
+def test_only_fixture_tests_changed_runs_no_tests(tmp_path: Path) -> None:
+    rc, err, _ = _commit(
+        tmp_path,
+        [],
+        uv_lock='name = "pytest"\n',
+        files={"suites/s/test_s5.py": "x\n"},
+        check="uv run pytest tests",
+        branch="work",
+    )
+    assert rc == 0, err
+    assert "no changed test file is among its tests" in err

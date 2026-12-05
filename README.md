@@ -216,6 +216,18 @@ On the sqlite-utils replay, CI's test command was `pytest --cov=...` after `pip 
 which the lockfile lacks, so every full run stopped with a usage error and every landing was
 blocked. Full runs now drop coverage options; they change no test result.
 
+0.3.9: on a work branch the gate passed every changed `test_*.py` to pytest, including a test
+fixture's own files (harness-eval's `suites/.../test_s5.py`) that CI never collects, and the
+collection error blocked the commit. Changed test files now count only when they are under the
+paths the test command names, or under pytest's `testpaths` when it names none.
+
+The 5-arm bench (3 runs each on two sagas and the sqlite-utils replay, Sonnet 5.5) after 0.3.8:
+saga traps lean (worktree per session) 70/72, lean's rules without hooks 69/72, harness-maker
+62/72, plain and oh-my-claudecode 43/70; 0 of 6 lean saga runs let a regression through. On the
+replay, the rules-only arm and harness-maker put `specs/` at the top of a flat-layout setuptools
+project and broke a fresh install in 3 of 3 runs; lean's gate built a fresh checkout, hit it and
+fixed it. A spec folder at the top can break packaging; keep that in mind for such projects.
+
 The gate's two earlier versions let regressions through when the test runner crashed or stopped
 early. Both cases are now in `tests/test_gate.py`.
 
