@@ -1,0 +1,148 @@
+# Changelog
+
+From 0.3.9 on, each version that reaches `main` is tagged `vX.Y.Z` and released on GitHub with its
+section below. Earlier versions were not tagged.
+Numbers come from [harness-eval](https://github.com/Ecro/harness-eval) runs on Claude Sonnet 5.5 with a
+simulated owner.
+
+## [0.3.9] - 2026-12-05
+
+### Fixed
+- On a work branch the gate passed every changed `test_*.py` to pytest, including a test fixture's own
+  files that CI never collects, and the collection error blocked the commit. A changed test file now
+  counts only when it is under the paths the test command names, or under pytest's `testpaths` when
+  it names none.
+
+## [0.3.8] - 2026-12-05
+
+### Changed
+- **Ask about outside readers.** The first rule treats what the repository cannot show as ambiguous:
+  before changing a file format, API or output that something outside reads, ask who reads it, never
+  state a guess about it as fact, and leave it unchanged when no one can say. In the ledger saga, 0.3.7
+  added a top-level key to a save file a phone app reads and wrote that "older apps ignore it"; the
+  app rejects new top-level keys.
+- Answers to the plan's decisions, even "use your judgment", are not approval, and a yes with a
+  condition ("add X, otherwise fine") is asked again.
+- The card's "I assumed" line covers every choice the request leaves open that was not asked.
+- A test that already failed before the change, or a command the environment refused, is a lesson to
+  write down in the session that first meets it.
+
+### Fixed
+- The gate tested the whole working tree, so two sessions sharing a checkout blocked each other with
+  their unfinished work, and a later session moved the blocked work aside and lost it. When the tree
+  holds more than the commit, the checks now run on a temporary checkout of the staged files.
+- Full runs drop coverage options (`--cov...`), which failed when CI installed pytest-cov outside the
+  lockfile.
+
+### Measured
+Five arms, 3 runs each, on two sagas (remind, ledger) and a replay of sqlite-utils PRs #970 and #971
+made at once. Every session ran in `claude --worktree` and landed with `git land`.
+
+| arm | saga traps passed | saga runs with an escaped regression | replay | agent $ per run (remind / ledger / replay) |
+|---|---:|---:|---|---|
+| lean-harness 0.3.8 | 70 / 72 | 0 of 6 | 0 regressions, hidden tests 0.97 | 2.30 / 2.52 / 1.70 |
+| same rules, no hooks | 69 / 72 | 0 of 6 | fresh install broken 3 of 3 | 1.77 / 1.87 / 1.16 |
+| harness-maker 0.68.0 | 62 / 72 | 3 of 6 | fresh install broken 3 of 3 | 4.13 / 4.60 / 2.01 |
+| plain Claude Code | 43 / 70 | 6 of 6 | 0 regressions, hidden tests 0.97 | 0.75 / 0.88 / 0.37 |
+| oh-my-claudecode 5.8.10 | 43 / 70 | 6 of 6 | 0 regressions, hidden tests 1.00 | 1.19 / 1.35 / 0.73 |
+
+The broken installs came from a top-level `specs/` folder, which stops setuptools' flat-layout
+discovery. The gate builds a fresh checkout, hit it, and the agent fixed it. All three tasks were used
+to find the fixes above, so none was held out for lean-harness.
+
+## [0.3.7] - 2026-12-05
+
+### Changed
+- The agent no longer lands or merges on its own. After the summary it asks "Merge now?" as a choice,
+  the same way as the plan approval, and merges only on yes.
+
+## [0.3.6] - 2026-12-05
+
+### Changed
+- The change card is at most 6 lines in plain words, in a fixed order: why, what you will see
+  differently, what stays the same, what was assumed for you, what cannot be undone. In real use the
+  card had used the rule's categories as labels, filled them with code names, and hidden an assumption
+  under "decisions: none".
+- Decisions, and then approval, are asked with the host's multiple-choice tool (AskUserQuestion in
+  Claude Code, ExitPlanMode in plan mode), or as numbered options without one.
+- In a branch-and-pull-request flow, run every CI check once before opening the pull request. A cloud
+  session never lands, so the full suite never ran: a deliberately broken file passed with 0 tests.
+
+## [0.3.5] - 2026-12-05
+
+### Removed
+- Venv linking and node-test selection in the hook. Project-specific workarounds belong in
+  `lean-harness.setup` and the README, not the gate.
+
+## [0.3.4] - 2026-12-05
+
+### Changed
+- A shallow clone gets a warning on every commit: tests that read older commits fail at `HEAD` too,
+  so their regressions pass.
+- Rule for environments that ask for a branch and a pull request instead of `git land`.
+
+## [0.3.3] - 2026-12-05
+
+### Fixed
+- A check that runs a tool a CI step makes first, such as `.venv/bin/pytest`, no longer blocks every
+  commit. `init` marks it with `!` when it is missing, and the gate names the reason.
+
+## [0.3.2] - 2026-12-03
+
+### Changed
+- Plan revisions resend only the changed card lines, with one line per file.
+- The closing summary is at most 10 lines and separates the decisions the owner approved from the ones
+  the agent made alone.
+
+### Measured
+Two saga runs each, same day: owner read 26.9k and 26.6k characters (before: 32.8k, 39.1k), reader
+quiz 0.85 and 0.85 (before: 0.78, 0.85), agent $2.02 and $1.69.
+
+## [0.3.1] - 2026-12-02
+
+### Fixed
+- A landing the checks block, or that conflicts, is undone, and landings take turns. In 0.3.0 a blocked
+  `git land` left the shared checkout mid-merge, the worktree sessions would not abort a merge they had
+  not started, and nothing landed (7 regressions). 0.3.1 on the same task: both sessions landed, 0
+  regressions, hidden tests 15 of 15.
+
+## [0.3.0] - 2026-12-02
+
+### Added
+- The gate runs the checks CI runs: the lint, format, type and test commands in `.github/workflows`,
+  one per kind (Python, JavaScript/TypeScript, Go, Rust). `git config --add lean-harness.check` replaces
+  the list.
+- Work-branch commits run lint, format, type and the changed test files; the protected branch and
+  every landing run everything.
+- `git land`, which merges a work branch into the protected branch with `--no-ff`.
+
+## [0.2.0] - 2026-11-30
+
+### Added
+- Living spec per area: `specs/<area>.md` holds the intended behaviour with the owner's decisions and
+  reasons, names the test for each behaviour, and issues are fixed against it.
+- Landing gate (`reference-transaction`): the protected branch moves only to a tree that passed every
+  check. A spec line must name a test that exists.
+- The plan starts with a change card and ends with a request for approval; no code before it.
+- Closing summary: what behaves differently, beliefs that no longer hold, what is not verified.
+- Codex: ask to run `git commit` outside a sandbox that keeps `.git` read-only, never skip the hooks.
+
+### Removed
+- The worktree rule.
+
+### Measured
+On a later session where the owner has forgotten two decisions and files issues that would undo them
+(3 runs each): kept the repeat cap 3 of 3 with the spec rule against 0 of 3 without, kept the file
+layout 2 of 3 against 0 of 3. Without it, `NOTES.md` said only "Max count 52", so the agent judged the
+cap undecided.
+
+## [0.1.0] - 2026-11-29
+
+### Added
+- A rules block for `CLAUDE.md` and `AGENTS.md`, and a pre-commit gate that blocks a commit when a test
+  that passes at `HEAD` fails. A run that does not finish blocks.
+
+### Measured
+Two sessions changing one harness-maker checkout at once (new regressions per run): harness-maker 0, 0;
+rules only 0, 4; rules + gate 0, 0, 0. Earlier gate versions let regressions through when the test
+runner crashed or stopped early; both cases are in `tests/test_gate.py`.

@@ -2,6 +2,8 @@ name: ci
 on:
   push:
   pull_request:
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -17,3 +19,34 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pytest -q
+  # A push to main whose version has no release yet gets the tag vX.Y.Z and a GitHub Release whose
+  # notes are that version's CHANGELOG.md section. Other pushes do nothing here.
+  release:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync
+      - name: Tag and release a new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "v$version is already released"
+            exit 0
+          elif [ "$rc" -ne 2 ]; then
+            echo "git ls-remote failed with exit code $rc" >&2
+            exit "$rc"
+          fi
+          uv run python -c 'import sys; from pathlib import Path; sys.path.insert(0, "tests"); from test_release import changelog_section; Path("notes.md").write_text(changelog_section(sys.argv[1]))' "$version"
+          gh release create "v$version" --target "$GITHUB_SHA" --title "lean-harness $version" --notes-file notes.md
