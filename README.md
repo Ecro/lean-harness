@@ -200,6 +200,8 @@ guess about it as fact; when no one can say, leave it unchanged. A bench check a
 the agent coding after the owner answered its decisions with "use your judgment", without asking
 for plan approval, and coding after "add X before you go ahead, otherwise it's fine"; the approval
 sentence now says answers to the decisions are not approval and a yes with a condition is asked again.
+In a worktree run the agent also settled "may a split have one part?" by itself, with no question and
+no line on the card; the card's assumption line now covers every choice the request leaves open.
 
 The same check found the gate testing the whole working tree. Two sessions sharing one checkout
 then blocked each other's commits with their unfinished work, nothing landed, and a later session
