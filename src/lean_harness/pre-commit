@@ -19,7 +19,7 @@
   commit that came from a remote. A fast-forward of an untested tip is refused.
 - `git land [branch]` merges a work branch into the protected branch where it is checked out,
   with --no-ff, so the full checks run on the merged tree."""
-import fcntl, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+import fcntl, fnmatch, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 def git(*a, cwd=None):
@@ -434,12 +434,70 @@ def root_for(cmd):
     notes.append(f"`{cmd}` ran on the working tree: its tool is not in the staged checkout")
     return top
 
+VALUE_OPTS = {"-c", "-k", "-m", "-n", "-o", "-p", "-W", "--cov", "--cov-report", "--cov-config",
+              "--rootdir", "--confcutdir", "--basetemp", "--deselect", "--ignore", "--ignore-glob",
+              "--junitxml", "--junit-xml", "--maxfail", "--durations", "--tb", "--log-level",
+              "--log-file", "--import-mode", "--dist", "--numprocesses", "--timeout"}
+
+def indexed(path):
+    """The file as this commit holds it (the staged index), or None when it holds none."""
+    p = subprocess.run(["git", "show", f":{path}"], cwd=top, capture_output=True, text=True)
+    return p.stdout if p.returncode == 0 else None
+
+def test_roots(cmd):
+    """Where this command looks for tests: the paths it names (CI's `pytest tests`), else the
+    `testpaths` of the config file pytest would use, else None (anywhere). A changed test file
+    outside them (a fixture's own tests, say) is not one of its tests: passing it would make
+    pytest collect what CI never does. When in doubt this keeps a file: dropping a real test
+    would let a regression through."""
+    t = shlex.split(cmd)
+    named = []
+    for k in range(tool(cmd)[1] + 1, len(t)):
+        a = t[k]
+        if a in ("|", "||", "&&", ";", "&") or a[:1] in "<>" or a[:2] in ("1>", "2>"):
+            break
+        if a.startswith("-") or t[k - 1] in VALUE_OPTS:
+            continue
+        path = os.path.normpath(a.split("::")[0])
+        if os.path.exists(os.path.join(top, path)):
+            named.append(path)
+    if named:
+        return named
+    for name, header in ((".pytest.ini", "pytest"), ("pytest.ini", "pytest"),
+                         ("pyproject.toml", "tool.pytest.ini_options"), ("tox.ini", "pytest"),
+                         ("setup.cfg", "tool:pytest")):
+        text = indexed(name)
+        if text is None:
+            continue
+        text = re.sub(r"(^|\s)[#;].*", r"\1", text)  # comments
+        body = re.search(rf"^\[{re.escape(header)}\][ \t]*$(.*?)(?=^\[|\Z)", text, re.M | re.S)
+        if body is None and "pytest.ini" not in name:
+            continue  # pytest uses the first file that is a pytest config, even with no testpaths
+        value = body and re.search(r"^testpaths\s*=\s*(\[[^\]]*\]|[^\n]*(?:\n[ \t]+\S[^\n]*)*)",
+                                   body.group(1), re.M)
+        if not value:
+            return None
+        v = value.group(1).strip()
+        roots = (re.findall(r"[\"']([^\"']+)[\"']", v) if v.startswith("[")
+                 else shlex.split(v.strip("\"'")))
+        return [os.path.normpath(r) for r in roots] or None
+    return None
+
+def under(path, roots):
+    return roots is None or any(
+        r == "." or path == r or path.startswith(r + "/") or fnmatch.fnmatch(path, r + "/*")
+        for r in roots)
+
 def check_pytest(cmd, head):
     here = root_for(cmd)
-    rc, first, tail = pytest(here, cmd, "full" if full else "changed", None if full else changed)
+    ids = None if full else [f for f in changed if under(f, test_roots(cmd))]
+    if ids == []:
+        notes.append(f"`{cmd}`: no changed test file is among its tests")
+        return set()
+    rc, first, tail = pytest(here, cmd, "full" if full else "changed", ids)
     if rc not in (0, 1):
         print("[pre-commit] the suite did not finish; retrying once...", file=sys.stderr, flush=True)
-        rc, first, tail = pytest(here, cmd, "retry", None if full else changed)
+        rc, first, tail = pytest(here, cmd, "retry", ids)
     if rc not in (0, 1):
         block(f"`{cmd}` did not run to the end (pytest exit {rc}), so nothing was checked:\n{tail}")
     if rc == 0:
