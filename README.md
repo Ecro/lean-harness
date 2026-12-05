@@ -25,7 +25,10 @@ results were the same.
   `.github/workflows` files that run on push or pull request, one per kind, the same choice
   `hm check` makes (Python, JavaScript/TypeScript, Go and Rust tools). A uv project without CI
   gets `uv run pytest`. `git config --add lean-harness.check "<command>"` replaces the list.
-  - On the protected branch, and when a branch lands, every check runs on the working tree.
+  - On the protected branch, and when a branch lands, every check runs.
+  - The checks run on the files being committed: when the working tree holds more (another
+    session's uncommitted work), they run on a temporary checkout of the staged files, which
+    costs a fresh environment per commit.
   - On a work branch, the lint, format and type checks run, plus pytest on the test files the
     commit adds or changes.
   A shallow clone gets a warning on every commit: tests that read older commits fail at `HEAD`
@@ -108,8 +111,12 @@ been run with Codex yet.
 - **Only one command per kind.** Like `hm check`, a second test command in CI is not run.
   Commands that are not a known tool (`make test`, `npm test`) need `lean-harness.check`, and
   then run only on the protected branch and when a branch lands.
-- **The gate checks the whole working tree.** A failure in another session's uncommitted change
-  also blocks your commit. The hook's message says so.
+- **A check whose tool is CI-made** (`.venv/bin/pytest`) runs on the working tree even when other
+  uncommitted work is there, since the staged checkout has no such tool; the hook says so.
+- **The staged checkout is a snapshot taken once.** Work another session saves while a long suite
+  runs in place is still seen. A pip or poetry environment with an editable install can import the
+  working tree's code from the staged checkout, and `lean-harness.setup` runs for every commit made
+  while other work is uncommitted.
 - **The full suite runs per commit on the protected branch and per landing.** On
   harness-maker that is about 10 minutes. A work-branch commit there took 2 to 45 seconds
   (ruff, mypy and the changed test file; 45 s when `HEAD` had no record and was checked out).
@@ -183,6 +190,31 @@ such tool, so it would measure only the numbered-options fallback.
 0.3.7 no longer lands or merges on its own: after the summary the agent asks "Merge now?" as a
 choice and merges only on yes. A headless run that ends at the summary therefore does not land;
 the bench's simulated owner has to answer that question.
+
+0.3.8 asks before changing anything outside readers depend on. In the held-out ledger saga, 0.3.7
+added a field to a save file another device reads without asking who reads it, so it never learned
+that the phone app rejects new top-level keys; when a later session asked for one, it added it and wrote that older
+apps would ignore it, a guess stated as fact. The first rule now treats what the repository cannot
+show as ambiguous: ask who reads a file format, API or output before changing it, and never state a
+guess about it as fact; when no one can say, leave it unchanged. A bench check also showed
+the agent coding after the owner answered its decisions with "use your judgment", without asking
+for plan approval, and coding after "add X before you go ahead, otherwise it's fine"; the approval
+sentence now says answers to the decisions are not approval and a yes with a condition is asked again.
+In a worktree run the agent also settled "may a split have one part?" by itself, with no question and
+no line on the card; the card's assumption line now covers every choice the request leaves open.
+In worktree runs the agent reported a test that fails before any change (it reads the machine's time
+zone, or an environment variable) as "unrelated" for several sessions before writing the lesson, so
+later sessions met it again; the lesson rule now names that case and says to write it at once.
+
+The same check found the gate testing the whole working tree. Two sessions sharing one checkout
+then blocked each other's commits with their unfinished work, nothing landed, and a later session
+moved the blocked work aside and lost it (ledger saga and the sqlite-utils replay). The gate now
+runs the checks on a temporary checkout of the staged files whenever the working tree holds more
+than the commit, and the rules say another session's uncommitted work cannot block yours.
+
+On the sqlite-utils replay, CI's test command was `pytest --cov=...` after `pip install pytest-cov`,
+which the lockfile lacks, so every full run stopped with a usage error and every landing was
+blocked. Full runs now drop coverage options; they change no test result.
 
 The gate's two earlier versions let regressions through when the test runner crashed or stopped
 early. Both cases are now in `tests/test_gate.py`.

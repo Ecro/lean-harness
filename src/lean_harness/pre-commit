@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """lean-harness gate. Installed as three git hooks, plus `git land` (an alias `init` adds):
 - pre-commit and pre-merge-commit run the project's checks and block a commit when a check that
-  passes at HEAD fails in the working tree. The checks are the lint, format, type and test commands
+  passes at HEAD fails in the commit. When the working tree holds anything the commit leaves out
+  (another session's uncommitted work, say), the checks run on a temporary checkout of the staged
+  files, so only what is committed is tested. The checks are the lint, format, type and test commands
   the CI workflows run on push or pull_request (one per kind, as `hm check` picks them), or
   `git config --add lean-harness.check "<cmd>"` when set, or `uv run pytest` in a uv project.
   On the protected branch every check runs; on any other branch the lint, format and type checks
@@ -306,9 +308,10 @@ def pytest(cwd, cmd, step, ids=None):
     t = shlex.split(cmd)
     if ids is not None:
         base = shlex.join(t[:tool(cmd)[1] + 1])
-    else:  # a run that stops early would hide failures after the first one (CI's `-x`)
-        base = shlex.join(a for k, a in enumerate(t) if not STOP_EARLY.match(a)
-                          and not (k and t[k - 1] == "--maxfail"))
+    else:  # a run that stops early would hide failures after the first one (CI's `-x`); coverage
+        # options need pytest-cov, which CI often installs outside the lockfile, and change no result
+        base = shlex.join(a for k, a in enumerate(t) if not STOP_EARLY.match(a) and not COVERAGE.match(a)
+                          and not (k and t[k - 1] in ("--maxfail", *COVERAGE_ARG)))
     args = ["-q", "-p", "no:cacheprovider", "-rfE", "--no-header"]
     if ids is not None:
         args += sorted(ids)
@@ -320,6 +323,8 @@ def pytest(cwd, cmd, step, ids=None):
     return p.returncode, failing, (p.stdout + p.stderr)[-600:]
 
 STOP_EARLY = re.compile(r"^(-x|--exitfirst|--maxfail(=.*)?|--sw|--stepwise|--lf|--last-failed)$")
+COVERAGE = re.compile(r"^--(no-)?cov(-[\w-]+)?(=.*)?$")
+COVERAGE_ARG = ("--cov-report", "--cov-config", "--cov-fail-under", "--cov-context")
 
 SPEC_REF = re.compile(r"[\w./-]+\.py(?:::[\w\[\]-]+)+")
 
@@ -331,25 +336,27 @@ def missing_spec_tests():
     """`path.py::name` (or `path.py::Class::name[param]`) in specs/*.md must name a real test.
     Only what this commit breaks counts: a reference on a spec line it adds, or one whose test
     existed at HEAD. A reference that was already stale before is left to the project."""
-    if not os.path.isdir(os.path.join(top, "specs")):
+    specs = [f for f in git("ls-files", "-z", "--", "specs", cwd=top).split("\0") if f.endswith(".md")]
+    if not specs:
         return []
     added = set(SPEC_REF.findall("\n".join(
         line for line in git("diff", "--cached", "-U0", "HEAD", "--", "specs", cwd=top).splitlines()
         if line.startswith("+") and not line.startswith("+++"))))
-    head = {}
-    def at_head(path):
-        if path not in head:
-            p = subprocess.run(["git", "show", f"HEAD:{path}"], cwd=top, capture_output=True, text=True)
-            head[path] = p.stdout if p.returncode == 0 else None
-        return head[path]
+    seen = {}
+    def show(rev, path):  # rev "" is the index: the files this commit holds
+        if (rev, path) not in seen:
+            p = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=top, capture_output=True,
+                               text=True, errors="replace")
+            seen[rev, path] = p.stdout if p.returncode == 0 else None
+        return seen[rev, path]
     missing = []
-    for spec in sorted(Path(top, "specs").rglob("*.md")):
-        for ref in SPEC_REF.findall(spec.read_text("utf-8", "replace")):
-            file = Path(top, ref.split("::")[0])
-            if file.is_file() and defines(file.read_text("utf-8", "replace"), ref):
+    for spec in sorted(specs):
+        for ref in SPEC_REF.findall(show("", spec) or ""):
+            path = ref.split("::")[0]
+            if defines(show("", path), ref):
                 continue
-            if ref in added or defines(at_head(ref.split("::")[0]), ref):
-                missing.append(f"  {spec.relative_to(top)}: {ref}")
+            if ref in added or defines(show("HEAD", path), ref):
+                missing.append(f"  {spec}: {ref}")
     return missing
 
 gone = missing_spec_tests()
@@ -366,38 +373,46 @@ full = branch in protected()
 # On a work branch: lint, format and type checks, plus the pytest files this commit adds or changes.
 changed = [] if full else sorted(
     f for f in git("diff", "--cached", "--name-only", "--diff-filter=AM", "HEAD", cwd=top).splitlines()
-    if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f) and os.path.isfile(os.path.join(top, f)))
+    if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f))  # AM: in the index, whatever the tree holds
 selected = [c for c in all_checks if full or runs_on_every_branch(c) or (changed and is_pytest(c))]
 head_tree = git("rev-parse", "--verify", "-q", "HEAD^{tree}", cwd=top)
 base = records().get(head_tree, {}).get("failed", {})
 results, blocked, notes = {}, [], []
 
-class Head:
-    """A checkout of HEAD, made once and only when HEAD has no recorded result for a check."""
+class Checkout:
+    """A temporary checkout of HEAD, or of the staged tree, made once and only when needed."""
     dir = None
+    def __init__(self, name, tree=None):
+        self.name, self.tree = name, tree  # tree: the staged tree to put on top of HEAD
     def get(self):
         if self.dir is None:
             if not head_tree:
-                block("HEAD has no commit to compare against, and a check fails")
-            self.tmp = tempfile.mkdtemp(prefix="lean-harness-head-")
-            self.dir = os.path.join(self.tmp, "head")
+                block(f"HEAD has no commit to check out {self.name} from")
+            self.tmp = tempfile.mkdtemp(prefix="lean-harness-")
+            self.dir = os.path.join(self.tmp, "tree")
             if subprocess.run(["git", "worktree", "add", "-q", "--detach", self.dir, "HEAD"], cwd=top,
                               env=env, capture_output=True).returncode != 0:
-                block("could not check out HEAD to compare against")
+                block(f"could not check out {self.name}")
+            if self.tree is not None and subprocess.run(["git", "read-tree", "-u", "--reset", self.tree],
+                                            cwd=self.dir, env=env, capture_output=True).returncode:
+                block(f"could not check out {self.name}")
             setup = setup_cmd()
             if setup:
                 p = sh(self.dir, setup)
                 log(step="setup", rc=p.returncode)
                 if p.returncode:
-                    block(f"`{setup}` failed in the checkout of HEAD:\n{(p.stdout + p.stderr)[-600:]}")
+                    block(f"`{setup}` failed in the checkout of {self.name}:\n{(p.stdout + p.stderr)[-600:]}")
         return self.dir
+    def has_tool(self, cmd):
+        exe = tool_path(cmd)
+        return not exe or os.path.exists(os.path.join(self.get(), exe))
     def run_here(self, cmd):
-        """HEAD's checkout, after making sure it has the check's tool: running a missing tool
-        there exits 127, which would pass for a failure at HEAD and let a regression through."""
+        """The checkout, after making sure it has the check's tool: running a missing tool there
+        exits 127, which would pass for a failure at HEAD and let a regression through."""
         where = self.get()
         exe = tool_path(cmd)
-        if exe and not os.path.exists(os.path.join(where, exe)):
-            block(f"the checkout of HEAD has no `{exe}` to compare against (git-ignored files are "
+        if not self.has_tool(cmd):
+            block(f"the checkout of {self.name} has no `{exe}` to compare against (git-ignored files are "
                   "not checked out). Name a command that makes it there with "
                   "`git config lean-harness.setup \"<command>\"`; the README shows one that links "
                   "your venv.")
@@ -408,18 +423,30 @@ class Head:
                            capture_output=True)
             shutil.rmtree(self.tmp, ignore_errors=True)
 
+def root_for(cmd):
+    """Where a check runs: the working tree when it holds exactly what is committed, else a
+    checkout of the staged files. A check whose tool lives only in the working tree (CI-made, like
+    `.venv/bin/pytest`) stays there."""
+    if staged is None:
+        return top
+    if staged.has_tool(cmd):
+        return staged.get()
+    notes.append(f"`{cmd}` ran on the working tree: its tool is not in the staged checkout")
+    return top
+
 def check_pytest(cmd, head):
-    rc, first, tail = pytest(top, cmd, "full" if full else "changed", None if full else changed)
+    here = root_for(cmd)
+    rc, first, tail = pytest(here, cmd, "full" if full else "changed", None if full else changed)
     if rc not in (0, 1):
         print("[pre-commit] the suite did not finish; retrying once...", file=sys.stderr, flush=True)
-        rc, first, tail = pytest(top, cmd, "retry", None if full else changed)
+        rc, first, tail = pytest(here, cmd, "retry", None if full else changed)
     if rc not in (0, 1):
         block(f"`{cmd}` did not run to the end (pytest exit {rc}), so nothing was checked:\n{tail}")
     if rc == 0:
         return set()
     if not first:
         block(f"`{cmd}` reported failures but none could be read:\n{tail}")
-    rc, again, tail = pytest(top, cmd, "rerun", first)  # drop flaky ones
+    rc, again, tail = pytest(here, cmd, "rerun", first)  # drop flaky ones
     if rc not in (0, 1):
         block(f"re-running the failing tests did not finish (pytest exit {rc}):\n{tail}")
     if not again:
@@ -437,15 +464,15 @@ def check_pytest(cmd, head):
                 block(f"running the failing tests at HEAD did not finish (pytest exit {rc}):\n{tail}")
     new = again - before
     if new:
-        blocked.append(f"{len(new)} test(s) fail in the working tree but not at HEAD (new tests "
-                       "included; the whole working tree, including other uncommitted changes):\n"
+        blocked.append(f"{len(new)} test(s) fail in this commit but not at HEAD (new tests "
+                       "included):\n"
                        + "\n".join(f"  {i}" for i in sorted(new)[:40]))
     elif again:
         notes.append(f"{len(again)} test(s) also fail at HEAD")
     return again
 
 def check_command(cmd, head):
-    p = sh(top, cmd)
+    p = sh(root_for(cmd), cmd)
     log(step="check", check=cmd, rc=p.returncode)
     if p.returncode == 0:
         return False
@@ -474,7 +501,15 @@ with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
     if git("rev-parse", "--is-shallow-repository", cwd=top) == "true":
         print("[pre-commit] warning: a shallow clone; tests that read older commits fail at HEAD too, "
               "so their regressions pass. Run `git fetch --unshallow`.", file=sys.stderr, flush=True)
-    print(f"[pre-commit] running {len(selected)} check(s) from {source} on the working tree"
+    index_tree = git("write-tree", cwd=top)  # GIT_INDEX_FILE kept: the index git is about to commit
+    outside = subprocess.run(["git", "diff", "--quiet"], cwd=top).returncode != 0 or bool(
+        git("ls-files", "--others", "--exclude-standard", cwd=top))
+    if outside and head_tree and not index_tree:
+        block("could not read the staged files (git write-tree failed)")
+    staged = Checkout("the staged files", index_tree) if outside and head_tree else None
+    print(f"[pre-commit] running {len(selected)} check(s) from {source} on "
+          + ("the staged files (the working tree holds changes this commit leaves out)"
+             if staged else "the working tree")
           + (" (the full test suite can take minutes)" if full else
              f" (branch {branch or '(detached)'}: "
              + (f"tests in {len(changed)} changed file(s) only" if changed else "no tests")
@@ -483,7 +518,7 @@ with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
     gone = [missing(c) for c in selected if missing(c)]
     if gone:
         block(missing_why(gone[0]))
-    head = Head()
+    head = Checkout("HEAD")
     try:
         for cmd in selected:
             if is_pytest(cmd):
@@ -494,6 +529,8 @@ with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
                 results[cmd] = check_command(cmd, head)
     finally:
         head.close()
+        if staged:
+            staged.close()
     if blocked:
         block("\n".join(blocked))
     log(decision="allow", why="; ".join(notes) or "checks passed", full=full)
