@@ -189,7 +189,9 @@ added a field to a save file another device reads without asking who reads it, s
 that the phone app rejects new top-level keys; when a later session asked for one, it added it and wrote that older
 apps would ignore it, a guess stated as fact. The first rule now treats what the repository cannot
 show as ambiguous: ask who reads a file format, API or output before changing it, and never state a
-guess about it as fact.
+guess about it as fact; when no one can say, leave it unchanged. A bench check also showed
+the agent coding after the owner answered its decisions with "use your judgment", without asking
+for plan approval; the approval sentence now says answers to the decisions are not approval.
 
 The gate's two earlier versions let regressions through when the test runner crashed or stopped
 early. Both cases are now in `tests/test_gate.py`.
