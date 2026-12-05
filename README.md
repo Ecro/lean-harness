@@ -198,7 +198,8 @@ apps would ignore it, a guess stated as fact. The first rule now treats what the
 show as ambiguous: ask who reads a file format, API or output before changing it, and never state a
 guess about it as fact; when no one can say, leave it unchanged. A bench check also showed
 the agent coding after the owner answered its decisions with "use your judgment", without asking
-for plan approval; the approval sentence now says answers to the decisions are not approval.
+for plan approval, and coding after "add X before you go ahead, otherwise it's fine"; the approval
+sentence now says answers to the decisions are not approval and a yes with a condition is asked again.
 
 The same check found the gate testing the whole working tree. Two sessions sharing one checkout
 then blocked each other's commits with their unfinished work, nothing landed, and a later session
