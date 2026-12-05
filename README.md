@@ -207,6 +207,10 @@ moved the blocked work aside and lost it (ledger saga and the sqlite-utils repla
 runs the checks on a temporary checkout of the staged files whenever the working tree holds more
 than the commit, and the rules say another session's uncommitted work cannot block yours.
 
+On the sqlite-utils replay, CI's test command was `pytest --cov=...` after `pip install pytest-cov`,
+which the lockfile lacks, so every full run stopped with a usage error and every landing was
+blocked. Full runs now drop coverage options; they change no test result.
+
 The gate's two earlier versions let regressions through when the test runner crashed or stopped
 early. Both cases are now in `tests/test_gate.py`.
 

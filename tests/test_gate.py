@@ -36,6 +36,7 @@ def _commit(
     args: str | None = None,
     files: dict[str, str] | None = None,
     untracked: dict[str, str] | None = None,
+    check: str | None = None,
 ) -> tuple[int, str, list[dict]]:
     repo = tmp_path / "repo"
     (repo / "tests").mkdir(parents=True)
@@ -46,6 +47,8 @@ def _commit(
     (repo / "uv.lock").write_text(uv_lock)
     if args is not None:
         subprocess.run(["git", "config", "lean-harness.pytest-args", args], cwd=repo, check=True)
+    if check is not None:
+        subprocess.run(["git", "config", "lean-harness.check", check], cwd=repo, check=True)
     hook = repo / ".git" / "hooks" / "pre-commit"
     hook.write_text(HOOK.read_text())
     hook.chmod(0o755)
@@ -222,3 +225,16 @@ def test_a_spec_with_a_non_ascii_name_still_guards_its_tests(tmp_path: Path) -> 
     (repo / "specs" / "café.md").write_text("- `tests/test_a.py::test_x`\n")
     rc, err, _ = _commit(tmp_path, [], files={"tests/test_a.py": "def test_y():\n    pass\n"})
     assert rc != 0 and "tests/test_a.py::test_x" in err
+
+
+def test_coverage_options_are_dropped_from_the_full_run(tmp_path: Path) -> None:
+    """sqlite-utils CI runs `pytest --cov=...` after `pip install pytest-cov`, which the lockfile
+    lacks: every full run exited 4 and blocked every landing."""
+    rc, err, _ = _commit(
+        tmp_path,
+        [step(0, ".\n")],
+        check="uv run --frozen pytest --cov=pkg --cov-report xml:c.xml -v",
+    )
+    assert rc == 0, err
+    run = (tmp_path / "args").read_text().splitlines()[0]
+    assert "cov" not in run and "c.xml" not in run and " -v " in run

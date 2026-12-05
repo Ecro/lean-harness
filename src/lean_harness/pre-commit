@@ -308,9 +308,10 @@ def pytest(cwd, cmd, step, ids=None):
     t = shlex.split(cmd)
     if ids is not None:
         base = shlex.join(t[:tool(cmd)[1] + 1])
-    else:  # a run that stops early would hide failures after the first one (CI's `-x`)
-        base = shlex.join(a for k, a in enumerate(t) if not STOP_EARLY.match(a)
-                          and not (k and t[k - 1] == "--maxfail"))
+    else:  # a run that stops early would hide failures after the first one (CI's `-x`); coverage
+        # options need pytest-cov, which CI often installs outside the lockfile, and change no result
+        base = shlex.join(a for k, a in enumerate(t) if not STOP_EARLY.match(a) and not COVERAGE.match(a)
+                          and not (k and t[k - 1] in ("--maxfail", *COVERAGE_ARG)))
     args = ["-q", "-p", "no:cacheprovider", "-rfE", "--no-header"]
     if ids is not None:
         args += sorted(ids)
@@ -322,6 +323,8 @@ def pytest(cwd, cmd, step, ids=None):
     return p.returncode, failing, (p.stdout + p.stderr)[-600:]
 
 STOP_EARLY = re.compile(r"^(-x|--exitfirst|--maxfail(=.*)?|--sw|--stepwise|--lf|--last-failed)$")
+COVERAGE = re.compile(r"^--(no-)?cov(-[\w-]+)?(=.*)?$")
+COVERAGE_ARG = ("--cov-report", "--cov-config", "--cov-fail-under", "--cov-context")
 
 SPEC_REF = re.compile(r"[\w./-]+\.py(?:::[\w\[\]-]+)+")
 
