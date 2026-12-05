@@ -113,6 +113,10 @@ been run with Codex yet.
   then run only on the protected branch and when a branch lands.
 - **A check whose tool is CI-made** (`.venv/bin/pytest`) runs on the working tree even when other
   uncommitted work is there, since the staged checkout has no such tool; the hook says so.
+- **The staged checkout is a snapshot taken once.** Work another session saves while a long suite
+  runs in place is still seen. A pip or poetry environment with an editable install can import the
+  working tree's code from the staged checkout, and `lean-harness.setup` runs for every commit made
+  while other work is uncommitted.
 - **The full suite runs per commit on the protected branch and per landing.** On
   harness-maker that is about 10 minutes. A work-branch commit there took 2 to 45 seconds
   (ruff, mypy and the changed test file; 45 s when `HEAD` had no record and was checked out).

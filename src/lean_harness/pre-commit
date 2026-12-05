@@ -333,7 +333,7 @@ def missing_spec_tests():
     """`path.py::name` (or `path.py::Class::name[param]`) in specs/*.md must name a real test.
     Only what this commit breaks counts: a reference on a spec line it adds, or one whose test
     existed at HEAD. A reference that was already stale before is left to the project."""
-    specs = [f for f in git("ls-files", "--", "specs", cwd=top).splitlines() if f.endswith(".md")]
+    specs = [f for f in git("ls-files", "-z", "--", "specs", cwd=top).split("\0") if f.endswith(".md")]
     if not specs:
         return []
     added = set(SPEC_REF.findall("\n".join(
@@ -370,7 +370,7 @@ full = branch in protected()
 # On a work branch: lint, format and type checks, plus the pytest files this commit adds or changes.
 changed = [] if full else sorted(
     f for f in git("diff", "--cached", "--name-only", "--diff-filter=AM", "HEAD", cwd=top).splitlines()
-    if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f) and os.path.isfile(os.path.join(top, f)))
+    if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f))  # AM: in the index, whatever the tree holds
 selected = [c for c in all_checks if full or runs_on_every_branch(c) or (changed and is_pytest(c))]
 head_tree = git("rev-parse", "--verify", "-q", "HEAD^{tree}", cwd=top)
 base = records().get(head_tree, {}).get("failed", {})
@@ -390,7 +390,7 @@ class Checkout:
             if subprocess.run(["git", "worktree", "add", "-q", "--detach", self.dir, "HEAD"], cwd=top,
                               env=env, capture_output=True).returncode != 0:
                 block(f"could not check out {self.name}")
-            if self.tree and subprocess.run(["git", "read-tree", "-u", "--reset", self.tree],
+            if self.tree is not None and subprocess.run(["git", "read-tree", "-u", "--reset", self.tree],
                                             cwd=self.dir, env=env, capture_output=True).returncode:
                 block(f"could not check out {self.name}")
             setup = setup_cmd()
@@ -501,6 +501,8 @@ with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
     index_tree = git("write-tree", cwd=top)  # GIT_INDEX_FILE kept: the index git is about to commit
     outside = subprocess.run(["git", "diff", "--quiet"], cwd=top).returncode != 0 or bool(
         git("ls-files", "--others", "--exclude-standard", cwd=top))
+    if outside and head_tree and not index_tree:
+        block("could not read the staged files (git write-tree failed)")
     staged = Checkout("the staged files", index_tree) if outside and head_tree else None
     print(f"[pre-commit] running {len(selected)} check(s) from {source} on "
           + ("the staged files (the working tree holds changes this commit leaves out)"

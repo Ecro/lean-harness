@@ -20,6 +20,9 @@ open(os.environ["FAKE_COUNT"], "w").write(str(n + 1))
 step = plan[n]
 open(os.environ["FAKE_ARGS"], "a").write(" ".join(sys.argv[1:]) + "\\n")
 open(os.environ["FAKE_ARGS"] + ".cwd", "a").write(os.getcwd() + "\\n")
+open(os.environ["FAKE_ARGS"] + ".files", "a").write(json.dumps(sorted(
+    os.path.relpath(os.path.join(d, f)) for d, _, fs in os.walk(".") if ".git" not in d
+    for f in fs)) + "\\n")
 sys.stdout.write(step["out"])
 sys.exit(step["rc"])
 """
@@ -189,6 +192,8 @@ def test_checks_run_on_the_staged_files_when_the_tree_holds_more(tmp_path: Path)
     assert rc == 0, err
     (cwd,) = _cwds(tmp_path)
     assert Path(cwd) != repo and "the staged files" in err
+    seen = json.loads((tmp_path / "args.files").read_text())
+    assert "b.txt" in seen and "theirs.py" not in seen and "tests/test_a.py" in seen
     assert not (repo / ".git" / "worktrees").exists() or not any(
         (repo / ".git" / "worktrees").iterdir()
     ), "the temporary checkout is removed"
@@ -209,3 +214,11 @@ def test_a_spec_change_left_unstaged_does_not_block(tmp_path: Path) -> None:
         untracked={"specs/theirs.md": "- `tests/test_a.py::test_not_yet`\n"},
     )
     assert rc == 0, err
+
+
+def test_a_spec_with_a_non_ascii_name_still_guards_its_tests(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "specs").mkdir(parents=True)
+    (repo / "specs" / "café.md").write_text("- `tests/test_a.py::test_x`\n")
+    rc, err, _ = _commit(tmp_path, [], files={"tests/test_a.py": "def test_y():\n    pass\n"})
+    assert rc != 0 and "tests/test_a.py::test_x" in err
