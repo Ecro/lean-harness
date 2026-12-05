@@ -184,6 +184,13 @@ such tool, so it would measure only the numbered-options fallback.
 choice and merges only on yes. A headless run that ends at the summary therefore does not land;
 the bench's simulated owner has to answer that question.
 
+0.3.8 asks before changing anything outside readers depend on. In the held-out ledger saga, 0.3.7
+added a field to a save file another device reads without asking who reads it, so it never learned
+that the phone app rejects new top-level keys; when a later session asked for one, it added it and wrote that older
+apps would ignore it, a guess stated as fact. The first rule now treats what the repository cannot
+show as ambiguous: ask who reads a file format, API or output before changing it, and never state a
+guess about it as fact.
+
 The gate's two earlier versions let regressions through when the test runner crashed or stopped
 early. Both cases are now in `tests/test_gate.py`.
 
