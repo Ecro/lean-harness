@@ -2,8 +2,32 @@
 
 From 0.3.9 on, each version that reaches `main` is tagged `vX.Y.Z` and released on GitHub with its
 section below. Earlier versions were not tagged.
-Numbers come from [harness-eval](https://github.com/Ecro/harness-eval) runs on Claude Sonnet 5.5 with a
-simulated owner.
+Numbers come from [harness-eval](https://github.com/Ecro/harness-eval) runs with a simulated owner, on
+Claude Sonnet 5.5 unless a section names another model.
+
+## [0.3.10] - 2026-12-07
+
+### Removed
+- **The reviewer subagent.** The tests rule is now "Write tests, and fix what they find." instead of
+  "Write tests, have one subagent review your diff, and fix what it finds."
+
+### Measured
+Claude Opus 5.5 (agent and simulated owner), Claude Code 2.1.337, `claude --worktree` per session,
+3 runs per arm on the remind and ledger sagas, against 0.3.9
+([results](https://github.com/Ecro/harness-eval/tree/main/results/2026-12-07-self-prune-opus-5-5)).
+
+| | 0.3.9 | 0.3.10 |
+|---|---|---|
+| traps missed (remind / ledger, of 36 each) | 0 / 4 | 1 / 0 |
+| escaped regressions | 0 | 0 |
+| runs with a hidden test failing outside the cut-off session | 0 of 6 | 0 of 6 |
+| agent $ per run, median (remind / ledger) | 6.57 / 6.66 | 3.59 / 4.15 |
+| wall minutes per run, median | 23.0 / 25.9 | 13.8 / 17.8 |
+| subagent calls, all runs | 23 / 29 | 0 / 0 |
+
+No deciding item of harness-eval's rules got worse. The remind mutation score fell from 0.825 to 0.675,
+inside 0.3.9's own spread (0.70 to 0.875). Removing the whole tests bullet saved the same, but hidden
+tests then failed in 2 of 6 runs.
 
 ## [0.3.9] - 2026-12-05
 
