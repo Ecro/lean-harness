@@ -22,11 +22,12 @@ Claude Opus 5.5 (agent and simulated owner), Claude Code 2.1.337, `claude --work
 | escaped regressions | 0 | 0 |
 | runs with a hidden test failing outside the cut-off session | 0 of 6 | 0 of 6 |
 | agent $ per run, median (remind / ledger) | 6.57 / 6.66 | 3.59 / 4.15 |
-| wall minutes per run, median | 23.0 / 25.9 | 13.8 / 17.8 |
+| wall minutes per run, median (remind / ledger) | 23.0 / 25.9 | 13.8 / 17.8 |
 | subagent calls, all runs | 23 / 29 | 0 / 0 |
 
-No deciding item of harness-eval's rules got worse. The remind mutation score fell from 0.825 to 0.675,
-inside 0.3.9's own spread (0.70 to 0.875). Removing the whole tests bullet saved the same, but hidden
+No deciding item of harness-eval's rules got worse. The remind mutation score fell from 0.825 to 0.675
+(median); 0.3.9's own runs spread from 0.70 to 0.875, wider than the drop, so the rules call it
+indistinguishable. Removing the whole tests bullet saved the same, but hidden
 tests then failed in 2 of 6 runs.
 
 ## [0.3.9] - 2026-12-05

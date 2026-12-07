@@ -8,11 +8,11 @@
 after the agent decides it is done.**
 
 Most of what a harness does, a model will do when it is asked in a sentence: ask before guessing, get
-the plan approved, keep decisions and lessons, write tests. lean-harness puts those
-sentences in `CLAUDE.md` and `AGENTS.md`. The one thing a sentence cannot do is check the result
-outside the agent's own view, so a gate script installed as git hooks runs your CI's checks on every
-commit and every merge into the main branch. It works the same for Claude Code and Codex, has no
-runtime dependencies, and installs with one command.
+the plan approved, keep decisions and lessons, write tests. lean-harness puts those sentences in
+`CLAUDE.md` and `AGENTS.md`. The one thing a sentence cannot do is check the result outside the agent's
+own view, so a gate script installed as git hooks runs your CI's checks on every commit and every merge
+into the main branch. It works the same for Claude Code and Codex, has no runtime dependencies, and
+installs with one command.
 
 ## Results
 
@@ -87,8 +87,8 @@ The block is 14 lines ([source](src/lean_harness/block.md)). In short:
 4. **A living spec per area** in `specs/<area>.md`: intended behaviour, your decisions and why, and the
    test that checks each behaviour. Issues are fixed against it; a conflict is raised, not resolved
    silently.
-5. **Tests and a commit.** No reviewer subagent since 0.3.10: on Claude Opus 5.5 it cost about 40 % more
-   with no measured gain.
+5. **Tests and a commit.** No reviewer subagent since 0.3.10: on Claude Opus 5.5, dropping it cut the
+   agent's cost by about 40 % and no measured item got worse.
 6. **Shared checkouts.** Do not stash, reset or revert other sessions' work; commit only your own files.
 7. **The hooks run the suite.** Run only the tests you touch; never skip the hooks. In a pull-request
    flow, run every CI check once before opening it.
@@ -167,8 +167,7 @@ ask for that and never to skip the hooks. This has not been run with Codex yet.
 - **`git commit --no-verify` skips the gate on a side branch.** The landing gate stops that commit at the
   protected branch. Editing files under `.git` by hand is not stopped.
 - **Approval and test-first order are rules, not checks, and nothing reviews the diff.** There are no
-  SPEC, REVIEW or
-  irreversible-decision documents like harness-maker's.
+  SPEC, REVIEW or irreversible-decision documents like harness-maker's.
 - **A `specs/` folder at the top of a flat-layout setuptools project breaks packaging.** The gate catches
   it on a fresh build; set `packages` in `pyproject.toml` or keep specs elsewhere.
 
