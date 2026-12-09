@@ -7,6 +7,7 @@
 "CLAUDE.md" = "src/lean_harness/block.md"
 ".git/hooks/pre-commit" = "src/lean_harness/pre-commit"
 ".git/hooks/pre-merge-commit" = "src/lean_harness/pre-commit"
+".git/hooks/commit-msg" = "src/lean_harness/pre-commit"
 ".git/hooks/reference-transaction" = "src/lean_harness/pre-commit"
 
 # `lean-harness init` also adds `git land`; the rules tell the agent to land a work branch with it.

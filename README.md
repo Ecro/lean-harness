@@ -66,6 +66,7 @@ Requirements: git, Python 3.11+ for the hooks, and [uv](https://docs.astral.sh/u
 |---|---|---|
 | rules block | `CLAUDE.md`, `AGENTS.md`, between `<!-- lean-harness:begin -->` and `<!-- lean-harness:end -->` | the working rules below; your text outside the block is kept |
 | commit gate | `.git/hooks/pre-commit`, `.git/hooks/pre-merge-commit` | runs your CI's checks and blocks a commit that breaks one that passed at `HEAD` |
+| test keeper (measured, not released) | `.git/hooks/commit-msg` | blocks a commit that removes a test `HEAD` had, or marks it to skip or to fail, unless the message names it on a `Removes-test: <file>::<test>` line |
 | landing gate | `.git/hooks/reference-transaction` | the protected branch moves only to a tree that passed every check |
 | `git land [branch]` | git alias | merges a work branch (for example a `claude --worktree` session) into the protected branch with `--no-ff`, so the full checks run on the merged tree |
 

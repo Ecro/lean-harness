@@ -5,6 +5,13 @@ section below. Earlier versions were not tagged.
 Numbers come from [harness-eval](https://github.com/Ecro/harness-eval) runs with a simulated owner, on
 Claude Sonnet 5.5 unless a section names another model.
 
+## [Unreleased]
+
+### Added (under measurement)
+- **A commit keeps the tests `HEAD` had.** A `commit-msg` hook blocks a commit that deletes a test,
+  or marks it to skip or to fail, unless the message names it on a `Removes-test: <file>::<test>`
+  line. The test gate compared only failing tests, so a deleted or skipped test passed it.
+
 ## [0.3.10] - 2026-12-07
 
 ### Removed

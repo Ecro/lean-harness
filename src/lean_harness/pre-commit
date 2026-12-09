@@ -14,6 +14,9 @@
   HEAD (`lean-harness.setup`, or `npm ci` and the like from the lockfile, prepares it).
   Every spec line that names `tests/x.py::test` must name a real test. A run that did not finish
   blocks. An allowed commit's tree and results are recorded.
+- commit-msg: a commit may not remove a test that existed at HEAD, or mark it to skip or to fail,
+  unless its message names that test on a `Removes-test: <file>::<test>` line (the owner agreed).
+  A test that moves to another file under the same name is kept. Merges are not checked again.
 - reference-transaction: the protected branch (`git config lean-harness.branch`, else main and
   master) only moves to a tree that passed the full checks, back to one of its ancestors, or to a
   commit that came from a remote. A fast-forward of an untested tip is refused.
@@ -271,6 +274,98 @@ if os.path.basename(sys.argv[0]) == "reference-transaction":
               "To land a branch, run `git land <branch>`, which merges it so the checks run. "
               "If the branch's changes are now staged, run `git commit` so the gate tests them.",
               file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+
+# ---------------------------------------------------------------- commit-msg: tests kept
+TEST_FILE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$")
+SKIPPING = re.compile(r"(^|\.)(skip|skipif|xfail|importorskip)$")
+
+def tests_in(text):
+    """{`Class::test` or `test`: True when it is skipped or expected to fail} for a test file's
+    source, or None when it does not parse (the other checks report that)."""
+    import ast
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    def name(node):
+        node = node.func if isinstance(node, ast.Call) else node
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+        return ".".join(reversed(parts))
+    def skips(nodes):
+        return any(SKIPPING.search(name(n)) for n in nodes)
+    def body_skips(fn):
+        return any(isinstance(n, ast.Call) and SKIPPING.search(name(n)) for n in ast.walk(fn))
+    module = any(isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "pytestmark" for t in n.targets)
+                 and any(isinstance(m, (ast.Attribute, ast.Call)) and SKIPPING.search(name(m))
+                         for m in ast.walk(n.value)) for n in tree.body)
+    out = {}
+    def add(fn, prefix, outer):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test"):
+            out[prefix + fn.name] = outer or skips(fn.decorator_list) or body_skips(fn)
+    for node in tree.body:
+        add(node, "", module)
+        if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            for item in node.body:
+                add(item, node.name + "::", module or skips(node.decorator_list))
+    return out
+
+def dropped_tests(allowed):
+    """Tests that existed at HEAD and that this commit deletes, or marks to skip or to fail.
+    A test that moves to another file under the same name is kept; `allowed` names exceptions."""
+    if not git("rev-parse", "--verify", "-q", "HEAD", cwd=top):
+        return []
+    def show(rev, path):
+        p = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=top, capture_output=True,
+                           text=True, errors="replace")
+        return p.stdout if p.returncode == 0 else None
+    before, after = {}, {}
+    for line in git("diff", "--cached", "--name-status", "-M", "HEAD", cwd=top).splitlines():
+        parts = line.split("\t")
+        old, new = parts[1], parts[-1]
+        if TEST_FILE.search(old) and parts[0][0] in "DMR":
+            before[old] = tests_in(show("HEAD", old) or "")
+        if TEST_FILE.search(new) and parts[0][0] in "AMR":
+            after[new] = tests_in(show("", new) or "")
+    kept = {t.split("::")[-1] for found in after.values() if found for t, s in found.items() if not s}
+    out = []
+    for path, found in sorted(before.items()):
+        now = after.get(path, {})
+        if found is None or now is None:
+            continue
+        for test, skipped in sorted(found.items()):
+            ref = f"{path}::{test}"
+            if skipped or ref in allowed or test.split("::")[-1] in allowed:
+                continue
+            if test in now and now[test]:
+                out.append(f"  {ref} (now skipped or expected to fail)")
+            elif test not in now and test.split("::")[-1] not in kept:
+                out.append(f"  {ref} (removed)")
+    return out
+
+if os.path.basename(sys.argv[0]) == "commit-msg":
+    if subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=top,
+                      capture_output=True).returncode == 0:
+        sys.exit(0)  # a merge: each of the branch's own commits was checked when it was made
+    message = open(sys.argv[1], encoding="utf-8", errors="replace").read() if sys.argv[1:] else ""
+    allowed = {m.strip() for m in re.findall(r"^Removes-test:\s*(\S+)\s*$", message, re.M)}
+    dropped = dropped_tests(allowed)
+    if dropped:
+        with open(os.path.join(common, "lean-harness.log"), "a") as f:
+            f.write(json.dumps({"pid": os.getpid(), "decision": "block", "why": "tests dropped",
+                                "tests": dropped}) + "\n")
+        print("[commit-msg] BLOCKED: this commit removes tests that existed at HEAD, or marks them to "
+              "skip or to fail:\n" + "\n".join(dropped[:40]) + "\nIf a test looks wrong, or the "
+              "change you were asked for contradicts it, that is the owner's call: tell them, and "
+              "change the test only after they agree. Then name each test you remove or skip on a "
+              "line `Removes-test: <file>::<test>` in the commit message. Do not bypass with "
+              "--no-verify.", file=sys.stderr)
         sys.exit(1)
     sys.exit(0)
 
