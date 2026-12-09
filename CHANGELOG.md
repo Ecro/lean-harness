@@ -12,6 +12,13 @@ Claude Sonnet 5.5 unless a section names another model.
   or marks it to skip or to fail, unless the message names it on a `Removes-test: <file>::<test>`
   line. The test gate compared only failing tests, so a deleted or skipped test passed it.
 
+### Changed (under measurement)
+- **The summary names every choice the owner did not state.** "the decisions you made without me"
+  became "every choice in the result that I did not state myself (the assumptions I approved count,
+  and so do choices you made while implementing)". In the saga quiz, owners answered "which decisions
+  did the agent make on its own?" correctly 0.31 to 0.40 of the time on Claude Opus 5.5, against 0.65
+  to 1.00 for the other questions.
+
 ### Fixed
 - **The gate names the tests that also fail at `HEAD`.** It printed only their count, so agents told
   the owner which tests "most likely" failed, or ran them again to find out (about half of the ledger

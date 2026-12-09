@@ -93,7 +93,8 @@ The block is 14 lines ([source](src/lean_harness/block.md)). In short:
 6. **Shared checkouts.** Do not stash, reset or revert other sessions' work; commit only your own files.
 7. **The hooks run the suite.** Run only the tests you touch; never skip the hooks. In a pull-request
    flow, run every CI check once before opening it.
-8. **A 10-line summary**: what behaves differently, decisions made without you, what you may still
+8. **A 10-line summary**: what behaves differently, every choice you did not state yourself (including
+   assumptions you approved and choices made while implementing), what you may still
    believe that is no longer true, what is risky or not verified. Then "Merge now?", and merge only on
    yes.
 
