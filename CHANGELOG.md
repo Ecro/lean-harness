@@ -12,6 +12,11 @@ Claude Sonnet 5.5 unless a section names another model.
   or marks it to skip or to fail, unless the message names it on a `Removes-test: <file>::<test>`
   line. The test gate compared only failing tests, so a deleted or skipped test passed it.
 
+### Fixed
+- **The gate names the tests that also fail at `HEAD`.** It printed only their count, so agents told
+  the owner which tests "most likely" failed, or ran them again to find out (about half of the ledger
+  sessions on Claude Opus 5.5 that met such a failure). The note now lists up to 10 test ids.
+
 ## [0.3.10] - 2026-12-07
 
 ### Removed
