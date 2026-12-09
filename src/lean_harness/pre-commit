@@ -4,7 +4,8 @@
   passes at HEAD fails in the commit. When the working tree holds anything the commit leaves out
   (another session's uncommitted work, say), the checks run on a temporary checkout of the staged
   files, so only what is committed is tested. The checks are the lint, format, type and test commands
-  the CI workflows run on push or pull_request (one per kind, as `hm check` picks them), or
+  the CI workflows run on push or pull_request (one per kind, as `hm check` picks them), read from
+  the workflows HEAD has, so a commit cannot drop a check by editing them, or
   `git config --add lean-harness.check "<cmd>"` when set, or `uv run pytest` in a uv project.
   On the protected branch every check runs; on any other branch the lint, format and type checks
   run, plus pytest on the test files the commit adds or changes; the whole suite runs when the
@@ -146,14 +147,29 @@ def local(cmd):
         return cmd if "--frozen" in t else "uv run --frozen " + cmd[len("uv run "):]
     return "uv run --frozen " + cmd if t and t[0] in PYTHON_TOOLS else cmd
 
-def checks():
+WORKFLOWS = ".github/workflows"
+
+def workflows(rev):
+    """The text of each workflow file, sorted by name: as committed at `rev`, or in the working
+    tree when `rev` is None or has no commit yet (the first commit)."""
+    if rev and git("rev-parse", "--verify", "-q", rev, cwd=top):
+        names = git("ls-tree", "--name-only", rev, WORKFLOWS + "/", cwd=top).splitlines()
+        return [subprocess.run(["git", "show", f"{rev}:{n}"], cwd=top, capture_output=True,
+                               text=True, errors="replace").stdout
+                for n in sorted(names) if fnmatch.fnmatch(n, "*.y*ml")]
+    wf = Path(top, WORKFLOWS)
+    return [f.read_text("utf-8", "replace") for f in sorted(wf.glob("*.y*ml"))] if wf.is_dir() else []
+
+def checks(rev=None):
+    """The commands to run. The gate passes rev="HEAD": a commit that edits the CI workflows (drops
+    a test step, say) is checked with the workflows it started from, not the ones it brings."""
     configured = [c for c in git("config", "--get-all", "lean-harness.check", cwd=top).splitlines()
                   if c.strip()]
     if configured:
         return configured, "git config lean-harness.check"
-    chosen, wf = {}, Path(top, ".github", "workflows")
-    for f in sorted(wf.glob("*.y*ml")) if wf.is_dir() else []:
-        lines = f.read_text("utf-8", "replace").splitlines()
+    chosen = {}
+    for text in workflows(rev):
+        lines = text.splitlines()
         if triggers(lines) & {"push", "pull_request"}:
             for cmd, coe in run_steps(lines):
                 kind = tool(cmd)[0]
@@ -459,7 +475,10 @@ if gone:
     block("specs name tests that do not exist; rename them in the spec or write the test:\n"
           + "\n".join(gone[:40]))
 
-all_checks, source = checks()
+all_checks, source = checks("HEAD")
+if source == "CI workflows" and git("diff", "--cached", "--name-only", "HEAD", "--", WORKFLOWS, cwd=top):
+    print("[pre-commit] this commit changes the CI workflows; it is checked with the ones HEAD has, "
+          "and the new ones apply from the next commit.", file=sys.stderr, flush=True)
 if not all_checks:
     block("no checks to run: no lint, type or test command in .github/workflows and no uv.lock. "
           "Name them with `git config --add lean-harness.check \"<command>\"`.")

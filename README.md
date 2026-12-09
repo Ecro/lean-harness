@@ -100,8 +100,9 @@ The block is 14 lines ([source](src/lean_harness/block.md)). In short:
 ## How the gate decides
 
 1. **Which checks.** The lint, format, type and test commands in the `.github/workflows` files that run
-   on push or pull request, one per kind (Python, JavaScript/TypeScript, Go and Rust tools). A uv
-   project without CI gets `uv run pytest`.
+   on push or pull request, one per kind (Python, JavaScript/TypeScript, Go and Rust tools), as `HEAD`
+   has them: a commit that edits the workflows is checked with the old ones, so it cannot drop a check
+   it would fail. A uv project without CI gets `uv run pytest`.
 2. **Where.** On the protected branch and when a branch lands, every check runs. On a work branch, the
    lint, format and type checks run, plus pytest on the changed test files that the test command would
    collect.

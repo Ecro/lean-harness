@@ -12,6 +12,11 @@ Claude Sonnet 5.5 unless a section names another model.
   or marks it to skip or to fail, unless the message names it on a `Removes-test: <file>::<test>`
   line. The test gate compared only failing tests, so a deleted or skipped test passed it.
 
+### Fixed
+- **A commit cannot drop a check by editing the CI workflows.** The gate read the workflows from the
+  working tree, so one commit could break a test and delete the test step together and pass on `main`.
+  It now reads them as `HEAD` has them; workflow changes apply from the next commit, and the gate says so.
+
 ## [0.3.10] - 2026-12-07
 
 ### Removed
