@@ -119,6 +119,23 @@ def test_gate(tmp_path: Path, plan: list[dict[str, object]], allowed: bool) -> N
     assert steps[-1]["decision"] == ("allow" if allowed else "block")
 
 
+def test_tests_that_also_fail_at_head_are_named(tmp_path: Path) -> None:
+    # Saga runs on Opus 5.5: with only a count, agents told the owner which tests "most likely"
+    # failed, or ran them again to find out. The note names them.
+    rc, err, _ = _commit(tmp_path, [step(1, FAIL), step(1, FAIL), step(1, FAIL)])
+    assert rc == 0, err
+    assert "1 test(s) also fail at HEAD: tests/test_a.py::test_x" in err
+
+
+def test_a_long_list_of_tests_failing_at_head_is_cut_at_ten(tmp_path: Path) -> None:
+    many = "".join(f"FAILED tests/test_a.py::test_{i:02} - x\n" for i in range(12))
+    rc, err, _ = _commit(tmp_path, [step(1, many), step(1, many), step(1, many)])
+    assert rc == 0, err
+    assert "12 test(s) also fail at HEAD: tests/test_a.py::test_00, " in err
+    assert "tests/test_a.py::test_09 and 2 more" in err
+    assert "test_10" not in err
+
+
 @pytest.mark.parametrize(
     ("uv_lock", "config", "expect"),
     [

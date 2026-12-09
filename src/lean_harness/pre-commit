@@ -621,7 +621,9 @@ def check_pytest(cmd, head):
                        "included):\n"
                        + "\n".join(f"  {i}" for i in sorted(new)[:40]))
     elif again:
-        notes.append(f"{len(again)} test(s) also fail at HEAD")
+        names = sorted(again)
+        more = f" and {len(names) - 10} more" if len(names) > 10 else ""
+        notes.append(f"{len(names)} test(s) also fail at HEAD: {', '.join(names[:10])}{more}")
     return again
 
 def check_command(cmd, head):
