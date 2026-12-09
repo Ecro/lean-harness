@@ -14,9 +14,9 @@ BEGIN, END = "<!-- lean-harness:begin", "<!-- lean-harness:end -->"
 BLOCK_RE = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?", re.DOTALL)
 GATE_MARK = "lean-harness gate"
 INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")  # Claude Code reads the first, Codex the second
-# One script, three hooks: commits and merges are tested, and the protected branch only moves to
-# a tested tree (it dispatches on the name it is run under).
-HOOKS = ("pre-commit", "pre-merge-commit", "reference-transaction")
+# One script, four hooks: commits and merges are tested, a commit keeps the tests HEAD had, and the
+# protected branch only moves to a tested tree (it dispatches on the name it is run under).
+HOOKS = ("pre-commit", "pre-merge-commit", "commit-msg", "reference-transaction")
 LAND = '!"$(git rev-parse --git-path hooks/pre-commit)" land'  # `git land [branch]`
 
 
