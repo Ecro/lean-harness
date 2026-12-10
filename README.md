@@ -36,9 +36,22 @@ put a `specs/` folder at the top of a flat-layout setuptools project, which brea
 sessions tested in an environment built earlier and never saw it. lean-harness's gate builds a fresh
 checkout, hit the failure, and the agent fixed it.
 
+**On a held-out saga.** The tasks above were also used to tune lean-harness. `timelog`, a saga built
+later that no version was tuned on, was run once against a claim written down before the run
+([results](https://github.com/Ecro/harness-eval/tree/main/results/2026-12-10-held-out-timelog-opus-5-5)).
+On Claude Opus 5.5, 3 runs each, 0.3.11 against plain Claude Code:
+
+| | plain Claude Code | lean-harness 0.3.11 |
+|---|---:|---:|
+| lessons kept, owner-only fact before code, approval before code, earlier decision kept | 0 / 12 | 12 / 12 |
+| runs with an escaped regression | 3 of 3 | 0 of 3 |
+| hidden tests passed | 0.76–0.88 | 1.0 |
+| owner reads per run (characters) | 18–22k | 39–40k |
+
+The claim held; the cost is that the owner reads about twice as much.
+
 > [!NOTE]
-> All three tasks were used to find the fixes in 0.3.8, so none was held out for lean-harness. The
-> owner is simulated. See [CHANGELOG.md](CHANGELOG.md) for each version's measurements.
+> The owner is simulated. See [CHANGELOG.md](CHANGELOG.md) for each version's measurements.
 
 ## Quickstart
 
