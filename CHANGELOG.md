@@ -13,6 +13,9 @@ Claude Sonnet 5.5 unless a section names another model.
   line. The test gate compared only failing tests, so a deleted or skipped test passed it.
 
 ### Fixed
+- **A commit cannot drop a check by editing the CI workflows.** The gate read the workflows from the
+  working tree, so one commit could break a test and delete the test step together and pass on `main`.
+  It now reads them as `HEAD` has them; workflow changes apply from the next commit, and the gate says so.
 - **The gate names the tests that also fail at `HEAD`.** It printed only their count, so agents told
   the owner which tests "most likely" failed, or ran them again to find out (about half of the ledger
   sessions on Claude Opus 5.5 that met such a failure). The note now lists up to 10 test ids.

@@ -327,3 +327,22 @@ def test_a_shallow_clone_is_warned_about(repo: Path, tmp_path: Path) -> None:
     p = _commit(clone, env, "test_new.py", "def test_x():\n    pass\n")
     assert p.returncode == 0, p.stderr
     assert "a shallow clone" in p.stderr
+
+
+LINT_CI = "on: [push, pull_request]\njobs:\n  t:\n    steps:\n      - run: ruff check .\n"
+
+
+def test_a_commit_cannot_drop_a_check_by_editing_the_ci_workflow(
+    repo: Path, tmp_path: Path
+) -> None:
+    wf = repo / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "ci.yml").write_text(LINT_CI)
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "--no-verify", "-m", "ci")
+    env = _gate(repo, tmp_path)
+    (wf / "ci.yml").write_text(LINT_CI.replace("ruff check .", "echo no lint"))
+    git(repo, "add", ".github")
+    p = _commit(repo, env, "lint-error")  # breaks the lint check and removes it in one commit
+    assert p.returncode != 0 and "passes at HEAD and fails now" in p.stderr
+    assert "checked with the ones HEAD has" in p.stderr
