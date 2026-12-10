@@ -7,7 +7,29 @@ Claude Sonnet 5.5 unless a section names another model.
 
 ## [Unreleased]
 
-### Added (under measurement)
+## [0.3.11] - 2026-12-10
+
+### Changed
+- **The summary sorts choices by who made them.** "The decisions you made without me" is now the
+  choices sorted as "You decided:" (including what the owner approved in the card), "You left to me:"
+  and "I decided without asking:" (including any change the owner did not ask for). A reader of the
+  summary could not tell what the owner had decided, handed back with "use your judgment", or never
+  seen, and guessed.
+
+### Measured
+Claude Opus 5.5 (agent and simulated owner), Claude Code 2.1.341, remind and ledger sagas, 3 runs of
+the change on 0.3.10 against 6 runs of 0.3.10
+([results](https://github.com/Ecro/harness-eval/tree/main/results/2026-12-10-lean-who-opus-5-5)).
+The criterion was written down before the run.
+
+| | 0.3.10 | 0.3.11 |
+|---|---|---|
+| reader quiz "which decisions did the agent make without the owner?" | 42/96 (0.44) | 32/48 (0.67) |
+| owner read chars per run, median (remind / ledger) | 35.1k / 38.0k | 36.8k / 37.6k |
+
+No deciding item of harness-eval's rules got worse; ledger lessons kept went from 3/6 to 3/3.
+
+### Added (not measured on its own)
 - **A commit keeps the tests `HEAD` had.** A `commit-msg` hook blocks a commit that deletes a test,
   or marks it to skip or to fail, unless the message names it on a `Removes-test: <file>::<test>`
   line. The test gate compared only failing tests, so a deleted or skipped test passed it.

@@ -22,7 +22,7 @@ wheels = [
 
 [[package]]
 name = "lean-harness"
-version = "0.3.10"
+version = "0.3.11"
 source = { editable = "." }
 
 [package.dev-dependencies]
