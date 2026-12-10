@@ -50,6 +50,21 @@ On Claude Opus 5.5, 3 runs each, 0.3.11 against plain Claude Code:
 
 The claim held; the cost is that the owner reads about twice as much.
 
+Two more held-out tasks, each run once against a claim written down before the run, did not hold
+as written:
+
+- **The same saga in TypeScript** (vitest, `tsc`, lean's checks read from the CI workflow;
+  [results](https://github.com/Ecro/harness-eval/tree/main/results/2026-12-11-held-out-timelog-ts-opus-5-5)).
+  0.3.11 was again better on lessons, owner facts, approval and earlier decisions (12 / 12 against
+  1 / 12) and on hidden tests (0.96 against 0.76–0.88), but worse on resuming cut-off work (0 of 3
+  against 3 of 3). On resume it reopened a point the interrupted session's approved plan had
+  settled, and dropped it when the owner said "use your judgment". Not fixed yet.
+- **Three real tomlkit PRs at once in one checkout**
+  ([results](https://github.com/Ecro/harness-eval/tree/main/results/2026-12-11-held-out-tomlkit-opus-5-5)).
+  0.3.11 could not land anything: the gate's temporary checkouts left tomlkit's test-data submodule
+  empty. 0.3.12 fixes that; rerun with the fix, lean landed 3 of 3, got approval and the owner's
+  facts before code in 3 of 3 (plain 0 of 3), with the same hidden-test result (1.0).
+
 > [!NOTE]
 > The owner is simulated. See [CHANGELOG.md](CHANGELOG.md) for each version's measurements.
 
