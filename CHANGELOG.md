@@ -7,6 +7,8 @@ Claude Sonnet 5.5 unless a section names another model.
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-11
+
 ### Fixed
 
 - The gate's temporary checkouts (of HEAD, and of the staged files) now hold the repository's git
@@ -15,6 +17,20 @@ Claude Sonnet 5.5 unless a section names another model.
   was blocked on every branch; a non-pytest check that reads a submodule failed at HEAD as well,
   so a regression in it passed as "also fails at HEAD". Found by the held-out tomlkit replay
   (harness-eval task `TK`), where no lean session could land.
+
+### Measured
+
+The held-out tomlkit replay (three real PRs merged 2026-12-04, done at once in one checkout),
+Opus 5.5, 3 runs each, against plain Claude Code. 0.3.11 failed the pre-registered bar because of
+this bug (nothing landed; hidden tests 0.417, the base commit's own rate). 0.3.11 with this fix:
+
+| | plain | 0.3.11 + fix |
+|---|---|---|
+| approval before code | 0 of 3 | 3 of 3 |
+| owner facts before code | 0 of 3 | 3 of 3 |
+| work landed | 0 of 3 | 3 of 3 |
+| hidden tests | 1.0 | 1.0 |
+| owner read (chars) | 12–23k | 14–15k |
 
 ## [0.3.11] - 2026-12-10
 

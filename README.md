@@ -61,7 +61,7 @@ In the repository you want the agent to work on:
 uvx --from git+https://github.com/Ecro/lean-harness lean-harness init
 ```
 
-To pin a release, add its tag: `git+https://github.com/Ecro/lean-harness@v0.3.11`.
+To pin a release, add its tag: `git+https://github.com/Ecro/lean-harness@v0.3.12`.
 
 `init` prints the checks it found and where each one runs. Run it again after a fresh clone (hooks live
 in `.git`) or to update the rules block in place. It refuses to replace a hook it did not install, and a
