@@ -346,3 +346,53 @@ def test_a_commit_cannot_drop_a_check_by_editing_the_ci_workflow(
     p = _commit(repo, env, "lint-error")  # breaks the lint check and removes it in one commit
     assert p.returncode != 0 and "passes at HEAD and fails now" in p.stderr
     assert "checked with the ones HEAD has" in p.stderr
+
+
+def _with_submodule(repo: Path, tmp_path: Path) -> None:
+    """`sub` is a submodule whose commit holds data.txt; HEAD records it and has no gate record."""
+    lib = tmp_path / "lib"
+    git(tmp_path, "init", "-q", "-b", "main", str(lib))
+    (lib / "data.txt").write_text("conformance data\n")
+    git(lib, "add", ".")
+    git(lib, "commit", "-q", "-m", "data")
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "sub")
+    git(repo, "commit", "-q", "--no-verify", "-m", "add submodule")
+    assert (repo / "sub" / "data.txt").exists()
+
+
+def test_the_checkout_of_head_has_the_submodules_files(repo: Path, tmp_path: Path) -> None:
+    """A temporary checkout used to leave submodules empty: a check that reads them failed at
+    HEAD too, so a regression passed as "also fails at HEAD" (and pytest, which cannot collect,
+    blocked every land in a repo with test data in a submodule)."""
+    _with_submodule(repo, tmp_path)
+    env = _gate(repo, tmp_path, "test -e sub/data.txt && test ! -e broken")
+    p = _commit(repo, env, "broken")
+    assert p.returncode != 0 and "passes at HEAD and fails now" in p.stderr
+    log = [json.loads(x) for x in (repo / ".git" / "lean-harness.log").read_text().splitlines()]
+    assert any(e.get("step") == "submodule" and e.get("path") == "sub" for e in log)
+
+
+def test_a_staged_checkout_has_the_submodules_files(repo: Path, tmp_path: Path) -> None:
+    _with_submodule(repo, tmp_path)
+    env = _gate(repo, tmp_path, "test -e sub/data.txt")
+    (repo / "a.txt").write_text("not staged\n")  # the checks run on a checkout of the staged files
+    p = _commit(repo, env, "b.txt")
+    assert p.returncode == 0, p.stderr
+    assert "also fails at HEAD" not in p.stderr
+    assert _records(repo)[-1]["failed"] == {"test -e sub/data.txt": False}
+    log = [json.loads(x) for x in (repo / ".git" / "lean-harness.log").read_text().splitlines()]
+    assert any(e.get("step") == "submodule" for e in log)
+
+
+def test_a_worktree_branch_lands_when_tests_read_a_submodule(repo: Path, tmp_path: Path) -> None:
+    """A session's worktree has no submodule files of its own; landing fills the checkout from
+    the main one."""
+    _with_submodule(repo, tmp_path)
+    env = _gate(repo, tmp_path, "test -e sub/data.txt")
+    wt = tmp_path / "wt"
+    git(repo, "worktree", "add", "-q", "-b", "work", str(wt))
+    assert not (wt / "sub" / "data.txt").exists()
+    assert _commit(wt, env, "b.txt").returncode == 0
+    land = git(wt, "land", check=False, env=env)
+    assert land.returncode == 0, land.stderr
+    assert (repo / "b.txt").exists()

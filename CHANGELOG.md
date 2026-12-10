@@ -7,6 +7,15 @@ Claude Sonnet 5.5 unless a section names another model.
 
 ## [Unreleased]
 
+### Fixed
+
+- The gate's temporary checkouts (of HEAD, and of the staged files) now hold the repository's git
+  submodules, filled from a checkout that has their commit. They used to be empty, so in a project
+  with test data in a submodule pytest could not collect, the run "did not finish", and `git land`
+  was blocked on every branch; a non-pytest check that reads a submodule failed at HEAD as well,
+  so a regression in it passed as "also fails at HEAD". Found by the held-out tomlkit replay
+  (harness-eval task `TK`), where no lean session could land.
+
 ## [0.3.11] - 2026-12-10
 
 ### Changed
