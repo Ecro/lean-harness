@@ -493,6 +493,36 @@ head_tree = git("rev-parse", "--verify", "-q", "HEAD^{tree}", cwd=top)
 base = records().get(head_tree, {}).get("failed", {})
 results, blocked, notes = {}, [], []
 
+def fill_submodules(dest):
+    """`git worktree add` leaves submodules empty, so a check that reads one (test data kept in a
+    submodule) would fail in the checkout and at HEAD alike. Fill each with the commit the checkout
+    records, from a checkout that has it (this one, else the main worktree), without a download;
+    else from its remote."""
+    links = [line.split("\t", 1) for line in subprocess.run(
+        ["git", "ls-files", "-s"], cwd=dest, env=env, capture_output=True, text=True).stdout.splitlines()
+        if line.startswith("160000 ")]
+    if not links:
+        return
+    listed = git("worktree", "list", "--porcelain", cwd=top).splitlines()
+    main = listed[0].split(" ", 1)[1] if listed and listed[0].startswith("worktree ") else top
+    for meta, path in links:
+        sha, target, how = meta.split()[1], os.path.join(dest, path), None
+        os.makedirs(target, exist_ok=True)
+        for base in dict.fromkeys([top, main]):
+            src = os.path.join(base, path)
+            if not os.path.exists(os.path.join(src, ".git")):
+                continue
+            tar = subprocess.run(["git", "archive", "--format=tar", sha], cwd=src, env=env, capture_output=True)
+            if tar.returncode == 0 and subprocess.run(["tar", "-x", "-C", target], input=tar.stdout,
+                                                      capture_output=True).returncode == 0:
+                how = src
+                break
+        if how is None:
+            p = subprocess.run(["git", "submodule", "update", "--init", "--", path], cwd=dest, env=env,
+                               capture_output=True, text=True)
+            how = f"remote (rc {p.returncode})"
+        log(step="submodule", path=path, source=how)
+
 class Checkout:
     """A temporary checkout of HEAD, or of the staged tree, made once and only when needed."""
     dir = None
@@ -510,6 +540,7 @@ class Checkout:
             if self.tree is not None and subprocess.run(["git", "read-tree", "-u", "--reset", self.tree],
                                             cwd=self.dir, env=env, capture_output=True).returncode:
                 block(f"could not check out {self.name}")
+            fill_submodules(self.dir)
             setup = setup_cmd()
             if setup:
                 p = sh(self.dir, setup)
