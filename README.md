@@ -48,7 +48,7 @@ In the repository you want the agent to work on:
 uvx --from git+https://github.com/Ecro/lean-harness lean-harness init
 ```
 
-To pin a release, add its tag: `git+https://github.com/Ecro/lean-harness@v0.3.10`.
+To pin a release, add its tag: `git+https://github.com/Ecro/lean-harness@v0.3.11`.
 
 `init` prints the checks it found and where each one runs. Run it again after a fresh clone (hooks live
 in `.git`) or to update the rules block in place. It refuses to replace a hook it did not install, and a
@@ -93,8 +93,9 @@ The block is 14 lines ([source](src/lean_harness/block.md)). In short:
 6. **Shared checkouts.** Do not stash, reset or revert other sessions' work; commit only your own files.
 7. **The hooks run the suite.** Run only the tests you touch; never skip the hooks. In a pull-request
    flow, run every CI check once before opening it.
-8. **A 10-line summary**: what behaves differently, decisions made without you, what you may still
-   believe that is no longer true, what is risky or not verified. Then "Merge now?", and merge only on
+8. **A 10-line summary**: what behaves differently; the choices sorted as "You decided", "You left to
+   me" and "I decided without asking"; what you may still believe that is no longer true; what is
+   risky or not verified. Then "Merge now?", and merge only on
    yes.
 
 ## How the gate decides
