@@ -143,7 +143,8 @@ The block is 14 lines ([source](src/lean_harness/block.md)). In short:
    running the check in a temporary checkout of `HEAD`.
 5. **Fail closed.** A run that does not finish blocks (pytest exit codes other than 0 and 1). CI's `-x`,
    `--maxfail` and coverage options are dropped from full runs. Each spec line's
-   `tests/<file>.py::<test>` must still exist.
+   `tests/<file>.py::<test>` must still exist. In any other language the same form is checked by
+   finding the name followed by `(` in that file (`crates/core/tests/seed.rs::same_seed`).
 
 Hooks that run at the same time take turns. Every run is logged to `.git/lean-harness.log`.
 
@@ -186,7 +187,8 @@ ask for that and never to skip the hooks. This has not been run with Codex yet.
   neither does a test that pytest starts some other way (`node --test x.test.mjs` from
   `tests/test_x.py`). Everything runs when the branch lands. A pull-request flow never lands, so the
   full run before opening the pull request is a rule, not a check.
-- **One command per kind.** A second test command in CI is not run. Commands that are not a known tool
+- **One command per kind.** A second test command in CI is not run. `cargo fmt` is read as the format
+  check only with `--check`. Commands that are not a known tool
   (`make test`, `npm test`) need `lean-harness.check`, and then run only on the protected branch and
   when a branch lands.
 - **The full suite runs per commit on the protected branch and per landing.** On harness-maker that is

@@ -7,6 +7,14 @@ Claude Sonnet 5.5 unless a section names another model.
 
 ## [Unreleased]
 
+### Added
+
+- A spec line may name a test in any language as `<path>::<name>`, and the gate checks it. Outside
+  Python the test is the name followed by `(` in that file, so a call passes as well as a definition;
+  there is no parser per language. `.py` references are checked as before. Not measured.
+- `cargo fmt` with `--check` in a CI workflow is read as the format check and runs on every commit.
+  Not measured.
+
 ## [0.3.12] - 2026-12-11
 
 ### Fixed

@@ -94,6 +94,21 @@ def test_only_push_and_pull_request_workflows_count(repo: Path, on: str, gating:
     assert [c["cmd"] for c in checks(repo)["checks"]] == (["cargo test"] if gating else [])
 
 
+def test_cargo_fmt_is_a_format_check_only_with_check(repo: Path) -> None:
+    """`cargo fmt` alone rewrites the files; only the `--check` forms are a check."""
+    wf = repo / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    steps = ["cargo fmt", "cargo fmt --all -- --check", "cargo clippy -- -D warnings", "cargo test"]
+    (wf / "ci.yml").write_text(
+        "on: push\njobs:\n  t:\n    steps:\n" + "".join(f"      - run: {s}\n" for s in steps)
+    )
+    assert [(c["kind"], c["cmd"], c["runs"]) for c in checks(repo)["checks"]] == [
+        ("format", "cargo fmt --all -- --check", "every commit"),
+        ("lint", "cargo clippy -- -D warnings", "every commit"),
+        ("test", "cargo test", "on the protected branch and when a branch lands"),
+    ]
+
+
 def test_configured_checks_replace_ci_and_lockfiles_pick_the_setup(repo: Path) -> None:
     git(repo, "config", "--add", "lean-harness.check", "npm test")
     git(repo, "config", "--add", "lean-harness.check", "npx eslint .")

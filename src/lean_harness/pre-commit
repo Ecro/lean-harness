@@ -13,8 +13,8 @@
   are re-run once to drop flaky ones); other commands pass or fail as a whole. HEAD's result comes
   from the record of HEAD's own commit, or else from running the check in a temporary checkout of
   HEAD (`lean-harness.setup`, or `npm ci` and the like from the lockfile, prepares it).
-  Every spec line that names `tests/x.py::test` must name a real test. A run that did not finish
-  blocks. An allowed commit's tree and results are recorded.
+  Every spec line that names `tests/x.py::test` (any language: `tests/x.rs::test`) must name a
+  real test. A run that did not finish blocks. An allowed commit's tree and results are recorded.
 - commit-msg: a commit may not remove a test that existed at HEAD, or mark it to skip or to fail,
   unless its message names that test on a `Removes-test: <file>::<test>` line (the owner agreed).
   A test that moves to another file under the same name is kept. Merges are not checked again.
@@ -85,6 +85,8 @@ def tool(cmd):
     if head == "go":
         return {"test": "test", "vet": "lint"}.get(verb), i
     if head == "cargo":
+        if verb == "fmt":  # without --check it rewrites the files, which is not a check
+            return ("format" if "--check" in t else None), i
         return {"test": "test", "check": "type", "clippy": "lint"}.get(verb), i
     return KINDS.get(head), i
 
@@ -437,14 +439,19 @@ STOP_EARLY = re.compile(r"^(-x|--exitfirst|--maxfail(=.*)?|--sw|--stepwise|--lf|
 COVERAGE = re.compile(r"^--(no-)?cov(-[\w-]+)?(=.*)?$")
 COVERAGE_ARG = ("--cov-report", "--cov-config", "--cov-fail-under", "--cov-context")
 
-SPEC_REF = re.compile(r"[\w./-]+\.py(?:::[\w\[\]-]+)+")
+SPEC_REF = re.compile(r"[\w./-]+\.\w+(?:::[\w\[\]-]+)+")
 
 def defines(text, ref):
-    name = re.sub(r"\[.*", "", ref.split("::")[-1])
-    return text is not None and re.search(rf"^\s*(?:async\s+)?def {re.escape(name)}\(", text, re.M)
+    """A Python file defines the name with `def`. In any other language the name followed by `(`
+    is enough (`fn name(`, `func Name(`, `void name(`): one rule, no parser per language."""
+    name = re.escape(re.sub(r"\[.*", "", ref.split("::")[-1]))
+    if ref.split("::")[0].endswith(".py"):
+        return text is not None and re.search(rf"^\s*(?:async\s+)?def {name}\(", text, re.M)
+    return text is not None and re.search(rf"\b{name}\s*\(", text)
 
 def missing_spec_tests():
-    """`path.py::name` (or `path.py::Class::name[param]`) in specs/*.md must name a real test.
+    """`path.py::name` (or `path.py::Class::name[param]`, or `path.rs::name` in any other
+    language) in specs/*.md must name a real test.
     Only what this commit breaks counts: a reference on a spec line it adds, or one whose test
     existed at HEAD. A reference that was already stale before is left to the project."""
     specs = [f for f in git("ls-files", "-z", "--", "specs", cwd=top).split("\0") if f.endswith(".md")]
