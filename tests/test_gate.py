@@ -183,6 +183,30 @@ def test_specs_must_name_real_tests(tmp_path: Path, spec: str, allowed: bool) ->
         assert "do not exist" in err and steps[-1]["decision"] == "block"
 
 
+@pytest.mark.parametrize(
+    ("path", "body", "name", "allowed"),
+    [
+        ("crates/core/tests/seed.rs", "#[test]\nfn same_seed() {}\n", "same_seed", True),
+        ("crates/core/src/rules.rs", "mod tests {\n    fn hit () {}\n}\n", "tests::hit", True),
+        ("pkg/cap_test.go", "func TestCap(t *testing.T) {}\n", "TestCap", True),
+        ("crates/core/tests/seed.rs", "#[test]\nfn same_seed() {}\n", "other_seed", False),
+        ("crates/core/tests/seed.rs", "// same_seed is gone\n", "same_seed", False),
+        ("crates/core/tests/seed.rs", "", "same_seed", False),
+    ],
+)
+def test_specs_name_tests_in_any_language(
+    tmp_path: Path, path: str, body: str, name: str, allowed: bool
+) -> None:
+    """Outside Python the name followed by `(` in the named file counts as the test."""
+    files = {"specs/engine.md": f"- seeded: `{path}::{name}`\n"}
+    if body:
+        files[path] = body
+    rc, err, steps = _commit(tmp_path, [step(0, ".\n")] if allowed else [], files=files)
+    assert (rc == 0) is allowed, err
+    if not allowed:
+        assert f"{path}::{name}" in err and steps[-1]["decision"] == "block"
+
+
 def test_a_reference_that_was_already_stale_does_not_block(tmp_path: Path) -> None:
     """An existing project's old specs may name tests that are long gone: not this commit's doing."""
     repo = tmp_path / "repo"
