@@ -272,6 +272,14 @@ def test_the_startup_file_moves_an_editable_install(tmp_path: Path, case: str) -
     write_to = tmp_path / "startup"
     write_to.mkdir()
     (write_to / "sitecustomize.py").write_text(startup)
+    # A Python that has a sitecustomize beside its standard library never reaches this one.
+    own = subprocess.run(
+        [str(venv / "bin" / "python"), "-c", ""],
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
     p = subprocess.run(
         [str(venv / "bin" / "python"), "-c", code],
         cwd=tmp_path,
@@ -285,7 +293,7 @@ def test_the_startup_file_moves_an_editable_install(tmp_path: Path, case: str) -
         check=True,
     )
     assert p.stderr == ""
-    own, found = p.stdout.splitlines()
-    assert own == "own"
+    assert p.stdout.startswith(own)
+    found = p.stdout.removeprefix(own)
     assert str(main) not in found and str(here) in found
     assert f"{here}/queue.py" not in found
