@@ -178,3 +178,39 @@ def test_landing_a_branch_that_is_already_in_says_so(repo: Path, tmp_path: Path)
     p = git(wt, "land", check=False)
     assert p.returncode == 0 and "nothing to land" in p.stderr
     assert git(repo, "log", "--format=%s").stdout.split() == ["base"]
+
+
+def test_land_does_not_move_another_branch_checked_out_meanwhile(
+    repo: Path, tmp_path: Path
+) -> None:
+    wt = _work_branch(repo, tmp_path)
+    _check(repo, f"git -C '{repo}' checkout -q -b feature")
+    p = git(wt, "land", check=False)
+    assert p.returncode != 0 and "no longer on main" in p.stderr
+    for branch in ("main", "feature"):
+        assert git(repo, "log", "--format=%s", branch).stdout.split() == ["base"]
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_an_index_that_another_session_holds_is_waited_for(repo: Path, released: bool) -> None:
+    lock = repo / ".git" / "index.lock"
+    free = f"(sleep 1; rm -f '{lock}') >/dev/null 2>&1 &" if released else "true"
+    _check(repo, f"touch '{lock}'; {free}")
+    (repo / "mine.txt").write_text("mine\n")
+    git(repo, "add", "mine.txt")
+    p = git(repo, "commit", "-q", "-m", "mine", check=False)
+    assert (p.returncode == 0) is released, p.stderr
+    if not released:
+        assert "could not read the staged files" in p.stderr and "index.lock" in p.stderr
+
+
+def test_a_file_name_that_is_not_utf8_does_not_stop_a_commit(repo: Path) -> None:
+    (Path(os.fsdecode(os.fsencode(repo) + b"/caf\xe9.txt"))).write_text("x")
+    _check(repo, "true")
+    (repo / "mine.txt").write_text("mine\n")
+    git(repo, "add", "mine.txt")
+    p = git(repo, "commit", "-q", "-m", "mine", check=False)
+    assert p.returncode == 0, p.stderr
+    git(repo, "add", ".")
+    p = git(repo, "commit", "-q", "-m", "theirs", check=False)
+    assert p.returncode == 0, p.stderr

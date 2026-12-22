@@ -135,3 +135,81 @@ def test_a_test_file_with_a_non_ascii_name_runs_on_a_work_branch(tmp_path: Path)
     repo = make(tmp_path, {"b.txt": "x"}, branch="work")
     p = commit(repo, {"tests/test_요금.py": "def test_x():\n    assert 0\n"})
     assert p.returncode != 0 and "tests/test_요금.py::test_x" in p.stderr
+
+
+@pytest.mark.parametrize("branch", ["work", "main"])
+def test_a_rename_alone_does_not_make_an_old_failure_new(tmp_path: Path, branch: str) -> None:
+    repo = make(tmp_path, {"test_a.py": OLD_FAILURE + "\n\n" + FIVE}, branch=branch)
+    git(repo, "mv", "test_a.py", "test_b.py")
+    p = git(repo, "commit", "-q", "-m", "rename", check=False)
+    assert p.returncode == 0, p.stderr
+    assert "1 test(s) also fail at HEAD: test_b.py::test_old" in p.stderr
+
+
+@pytest.fixture(params=["pth", "finder"])
+def editable(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
+    """A repository whose environment has it installed in editable mode, as pip does it: a path to
+    its `src`, or setuptools' finder that maps the package."""
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    site = next(venv.glob("lib/python*/site-packages"))
+    src = tmp_path / "repo" / "src"
+    ours = [p for p in sys.path if p.endswith("site-packages")]  # for pytest itself
+    first = str(src)
+    if request.param == "finder":
+        first = "import __editable___pk_finder; __editable___pk_finder.install()"
+        (site / "__editable___pk_finder.py").write_text(FINDER.format(pk=str(src / "pk")))
+    (site / "a.pth").write_text("\n".join([first, *ours]) + "\n")
+    script = venv / "bin" / "pytest"
+    script.write_text(f"#!{venv}/bin/python\nimport pytest, sys\nsys.exit(pytest.console_main())\n")
+    script.chmod(0o755)
+    files = {
+        "src/pk/__init__.py": "VALUE = 1\n",
+        "tests/test_pk.py": "import pk\n\n\ndef test_value():\n    assert pk.VALUE == 1\n",
+    }
+    repo = make(tmp_path, files)
+    git(repo, "config", "lean-harness.check", str(script))
+    git(repo, "config", "alias.land", cli.LAND)
+    return repo
+
+
+FINDER = """import importlib.util, sys
+MAPPING = {{"pk": "{pk}"}}
+
+class Finder:
+    @classmethod
+    def find_spec(cls, name, path=None, target=None):
+        if name in MAPPING:
+            return importlib.util.spec_from_file_location(name, MAPPING[name] + "/__init__.py")
+
+def install():
+    sys.meta_path.append(Finder)
+"""
+
+
+def test_land_tests_the_merge_not_the_editable_install_of_main(
+    editable: Path, tmp_path: Path
+) -> None:
+    """The landing checkout has the merge; the environment imports the main checkout, which has
+    not. The check read the old code and the regression landed."""
+    wt = tmp_path / "wt"
+    git(editable, "worktree", "add", "-q", "-b", "work", str(wt))
+    (wt / "src" / "pk" / "__init__.py").write_text("VALUE = 2\n")
+    git(wt, "commit", "-qam", "break")
+    p = git(wt, "land", check=False)
+    assert p.returncode != 0 and "tests/test_pk.py::test_value" in p.stderr
+    (wt / "tests" / "test_pk.py").write_text(
+        (wt / "tests" / "test_pk.py").read_text().replace("== 1", "== 2")
+    )
+    git(wt, "commit", "-q", "--no-verify", "-am", "the test wants the new value")
+    p = git(wt, "land", check=False)
+    assert p.returncode == 0, p.stderr
+
+
+def test_a_staged_checkout_tests_its_own_code_with_an_editable_install(editable: Path) -> None:
+    (editable / "other.txt").write_text("another session's work\n")  # so a checkout is made
+    (editable / "src" / "pk" / "__init__.py").write_text("VALUE = 2\n")
+    git(editable, "add", "src")
+    (editable / "src" / "pk" / "__init__.py").write_text("VALUE = 1\n")  # not staged
+    p = git(editable, "commit", "-q", "-m", "break", check=False)
+    assert p.returncode != 0 and "tests/test_pk.py::test_value" in p.stderr

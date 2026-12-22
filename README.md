@@ -202,8 +202,11 @@ ask for that and never to skip the hooks. This has not been run with Codex yet.
   `init` lists all of these.
 - **The full suite runs per commit on the protected branch and per landing.** On harness-maker that is
   about 10 minutes; a work-branch commit there takes 2 to 45 seconds.
-- **The staged checkout is a snapshot.** A pip or poetry environment with an editable install can import
-  the working tree's code from it. A check whose tool is CI-made runs on the working tree instead.
+- **An editable install points at one checkout.** When a pip or poetry environment has your project
+  installed that way, the gate puts the temporary checkout's own folders first on `PYTHONPATH`. It finds
+  them for a check that starts with `python` or with a script pip installed (`pytest`), not for a tool
+  started through another runner. A check whose tool is CI-made runs on the working tree instead, except
+  when a branch lands.
 - **A landing is checked in a fresh checkout**, so it has no git-ignored files and builds its own
   environment (`uv run` from its cache, `npm ci`). A git-ignored file that the tests need has to be made
   by `lean-harness.setup`.

@@ -496,3 +496,40 @@ def test_a_variable_before_pytest_stays_a_variable(repo: Path, tmp_path: Path) -
     p = _commit(repo, env, "b.txt")
     assert p.returncode == 0, p.stderr
     assert (tmp_path / "args").read_text().startswith("b c|-q ")
+
+
+def test_checks_of_one_kind_in_a_chain_stay_together(repo: Path) -> None:
+    """Splitting `mypy src && mypy tests` would drop the second, since one type command runs."""
+    (repo / "uv.lock").write_text("")
+    got = _ci(repo, "run: mypy src && ruff check . && mypy tests && pytest a && pytest b")
+    assert [(c["kind"], c["cmd"]) for c in got["checks"]] == [
+        ("type", "uv run --frozen mypy src && uv run --frozen mypy tests"),
+        ("lint", "uv run --frozen ruff check ."),
+        ("test", "uv run --frozen pytest a"),
+    ]
+    assert [u["cmd"] for u in got["unread"]] == ["pytest b"]
+
+
+@pytest.mark.parametrize(
+    "command", ["uv run --python $V pytest", "uv run --python=${{matrix.python}} pytest"]
+)
+def test_a_command_the_shell_fills_in_before_the_tool_is_shown_not_run(
+    repo: Path, command: str
+) -> None:
+    got = _ci(repo, "run: ruff check .", f"run: {command}")
+    assert [c["cmd"] for c in got["checks"]] == ["ruff check ."]
+    assert got["unread"] == [{"cmd": command, "why": "not run"}]
+
+
+@pytest.mark.parametrize("first", ["#!/usr/bin/env python3", "#!/no/such/python", "#!/bin/sh"])
+def test_any_script_can_be_a_check_in_a_temporary_checkout(
+    repo: Path, tmp_path: Path, first: str
+) -> None:
+    """There the gate asks the Python behind a script what it imports; not every script has one."""
+    env = _gate(repo, tmp_path, "mytool || true")
+    (tmp_path / "bin" / "mytool").write_text(f"{first}\n")
+    (tmp_path / "bin" / "mytool").chmod(0o755)
+    (repo / "theirs.txt").write_text("x\n")
+    p = _commit(repo, env, "b.txt")
+    assert p.returncode == 0, p.stderr
+    assert "the staged files" in p.stderr

@@ -26,6 +26,9 @@ harness-eval: its recent runs give each session a worktree, so they do not share
   the test keeper sees the latter too.
 - `git branch -f`, `git update-ref` and `git checkout -B` no longer move the protected branch to an
   untested tip.
+- In a temporary checkout, a check no longer imports the project from the checkout that a pip editable
+  install points at, so it tests the code of the commit.
+- Renaming a test file no longer turns a test that already failed into a new failure.
 - A new failing test in an old file is named, instead of "running the failing tests at HEAD did not
   finish (pytest exit 4)".
 

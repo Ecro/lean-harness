@@ -43,9 +43,16 @@ session lose its work or let a regression into the protected branch.
 - When the protected branch moved during the checks, the landing merges and checks again (three times at
   most): `tests/test_shared_checkout.py::test_land_merges_again_when_main_moved_during_the_checks`
 - The landing checkout is prepared like the one of `HEAD` (submodules, then `lean-harness.setup`). A
-  check whose git-ignored tool is missing there blocks. It does not fall back to the main checkout's
-  tool, because an editable install there would test the main branch's code, not the merge:
+  check whose git-ignored tool is missing there blocks, with the setting that makes it:
   `tests/test_shared_checkout.py::test_land_prepares_its_checkout_with_the_setup_command`
+- A landing moves the protected branch only: when another branch is checked out there by then, it stops:
+  `tests/test_shared_checkout.py::test_land_does_not_move_another_branch_checked_out_meanwhile`
+- A check in a temporary checkout tests that checkout's code, also when the environment has the project
+  installed in editable mode from another checkout:
+  `tests/test_real_pytest.py::test_land_tests_the_merge_not_the_editable_install_of_main`,
+  `tests/test_real_pytest.py::test_a_staged_checkout_tests_its_own_code_with_an_editable_install`
+- An index that another session holds for a moment is waited for (10 seconds):
+  `tests/test_shared_checkout.py::test_an_index_that_another_session_holds_is_waited_for`
 - A commit is blocked when the staged files changed while its checks ran. Only the tree that was checked
   is recorded as tested:
   `tests/test_shared_checkout.py::test_a_file_staged_during_the_checks_is_not_committed_untested`,
@@ -57,6 +64,8 @@ session lose its work or let a regression into the protected branch.
   `tests/test_real_pytest.py::test_a_regression_in_a_test_with_a_space_in_its_name_blocks`
 - A failing test that `HEAD` does not have is a new failure and is named, also when its file exists at
   `HEAD`: `tests/test_real_pytest.py::test_a_new_failing_test_in_an_old_file_is_named`
+- A rename alone does not turn a test that already failed into a new failure:
+  `tests/test_real_pytest.py::test_a_rename_alone_does_not_make_an_old_failure_new`
 - On a work branch a renamed test file runs like an added one, and file names may hold any characters:
   `tests/test_real_pytest.py::test_a_renamed_and_edited_test_file_runs_on_a_work_branch`,
   `tests/test_real_pytest.py::test_a_test_file_with_a_non_ascii_name_runs_on_a_work_branch`,
@@ -70,11 +79,13 @@ session lose its work or let a regression into the protected branch.
 ## Which CI commands are read
 
 - A tool is found behind `uvx`, `uv tool run`, `uv run` options with a value, and leading `NAME=value`
-  words. A value with `$` in it is not read, because the gate rebuilds the command and would lose it:
+  words. A command with `$` before the tool is not read, because the gate rebuilds the command and would
+  lose the value: `tests/test_checks.py::test_a_command_the_shell_fills_in_before_the_tool_is_shown_not_run`,
   `tests/test_checks.py::test_more_ways_to_call_a_tool_are_read`,
   `tests/test_checks.py::test_a_variable_before_pytest_stays_a_variable`
 - `a && b` is read as two commands when both are checks:
-  `tests/test_checks.py::test_a_chain_of_checks_is_read_as_each_of_them`
+  `tests/test_checks.py::test_a_chain_of_checks_is_read_as_each_of_them`. Checks of one kind stay
+  together, except pytest: `tests/test_checks.py::test_checks_of_one_kind_in_a_chain_stay_together`
 - `init` shows what looks like a check and is not run, or is run without the step's `working-directory`
   or `env`. A silent miss reads as "covered":
   `tests/test_checks.py::test_init_names_the_ci_commands_the_gate_does_not_run_as_ci_does`
