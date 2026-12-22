@@ -3,9 +3,15 @@ committed untested nor lost. Checks here are shell commands that play the other 
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import shutil
+import signal
 import subprocess
+import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -214,3 +220,192 @@ def test_a_file_name_that_is_not_utf8_does_not_stop_a_commit(repo: Path) -> None
     git(repo, "add", ".")
     p = git(repo, "commit", "-q", "-m", "theirs", check=False)
     assert p.returncode == 0, p.stderr
+
+
+def _clone(repo: Path, tmp_path: Path) -> Path:
+    """A clone on a work branch, as a cloud session has it, with the gate installed."""
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", str(repo), str(clone))
+    for name in cli.HOOKS:
+        shutil.copy(repo / ".git" / "hooks" / name, clone / ".git" / "hooks" / name)
+    git(clone, "config", "alias.land", cli.LAND)
+    git(clone, "checkout", "-q", "-b", "work")
+    (clone / "work.txt").write_text("work\n")
+    git(clone, "add", "work.txt")
+    git(clone, "commit", "-q", "--no-verify", "-m", "work")
+    return clone
+
+
+def test_land_check_runs_everything_on_the_merge_with_the_newest_main_and_moves_nothing(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Each side passes alone; together they do not. The clone has not fetched the newer main."""
+    clone = _clone(repo, tmp_path)
+    _check(clone, "test ! -e work.txt || test ! -e newer.txt")
+    refs = git(clone, "for-each-ref", "refs/heads").stdout
+    p = git(clone, "land", "--check", check=False)
+    assert p.returncode == 0 and "work passes every check when merged with origin/main" in p.stderr
+    git(repo, "config", "lean-harness.branch", "elsewhere")  # main moves there as on a server
+    (repo / "newer.txt").write_text("newer\n")
+    git(repo, "add", "newer.txt")
+    git(repo, "commit", "-q", "--no-verify", "-m", "newer")
+    (clone / "mine.txt").write_text("not committed\n")
+    p = git(clone, "land", "--check", check=False)
+    assert p.returncode != 0 and "passes at HEAD and fails now" in p.stderr
+    assert "uncommitted changes" in p.stderr
+    assert git(clone, "for-each-ref", "refs/heads").stdout == refs
+    assert git(clone, "worktree", "list").stdout.count("\n") == 1
+    assert (clone / "mine.txt").read_text() == "not committed\n"
+
+
+def test_land_check_names_a_conflict_with_main(repo: Path, tmp_path: Path) -> None:
+    clone = _clone(repo, tmp_path)
+    _check(clone, "true")
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "work.txt").write_text("theirs\n")
+    git(repo, "add", "work.txt")
+    git(repo, "commit", "-q", "--no-verify", "-m", "theirs")
+    git(repo, "config", "lean-harness.branch", "elsewhere")
+    git(repo, "branch", "-q", "-f", "main", "side")
+    p = git(clone, "land", "--check", check=False)
+    assert p.returncode != 0 and "conflicts with origin/main in work.txt" in p.stderr
+
+
+def test_land_check_without_a_remote_uses_the_local_main(repo: Path, tmp_path: Path) -> None:
+    wt = _work_branch(repo, tmp_path)
+    _check(repo, "test ! -e work.txt")
+    p = git(wt, "land", "--check", check=False)
+    assert p.returncode != 0 and "checking work merged with main" in p.stderr
+    p = git(repo, "land", "--check", "work", check=False)  # from the main checkout, by name
+    assert p.returncode != 0 and "checking work merged with main" in p.stderr
+    _check(repo, "true")
+    p = git(wt, "land", "--check", check=False)
+    assert p.returncode == 0 and "Nothing was merged or moved" in p.stderr
+    assert git(repo, "log", "--format=%s", "main").stdout.split() == ["base"]
+
+
+def test_land_check_in_a_shallow_clone_says_what_is_missing(repo: Path, tmp_path: Path) -> None:
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", "--depth=1", f"file://{repo}", str(clone))
+    git(clone, "checkout", "-q", "-b", "work")
+    git(repo, "config", "lean-harness.branch", "elsewhere")
+    git(repo, "checkout", "-q", "--orphan", "other")
+    git(repo, "commit", "-q", "--no-verify", "-m", "other")
+    git(repo, "branch", "-q", "-f", "main", "other")
+    p = subprocess.run(
+        [sys.executable, str(HOOK), "land", "--check"],
+        cwd=clone,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p.returncode == 1 and "git fetch --unshallow" in p.stderr
+
+
+def test_land_resolves_the_branch_before_it_leaves_the_checkout(repo: Path, tmp_path: Path) -> None:
+    """In the temporary checkout HEAD is main, so `HEAD` read as "already in main"."""
+    wt = _work_branch(repo, tmp_path)
+    _check(repo, "test ! -e work.txt")
+    for args in (["--check", "HEAD"], ["--check", "@"], ["HEAD"]):
+        p = git(wt, "land", *args, check=False)
+        assert p.returncode != 0 and "passes at HEAD and fails now" in p.stderr
+    p = git(wt, "land", "--check", "no-such-branch", check=False)
+    assert p.returncode != 0 and "there is no branch no-such-branch" in p.stderr
+
+
+@pytest.mark.parametrize("args", [["--check"], []])
+def test_land_does_not_pass_when_the_checks_did_not_run(
+    repo: Path, tmp_path: Path, args: list[str]
+) -> None:
+    wt = _work_branch(repo, tmp_path)
+    _check(repo, "false")
+    (repo / ".git" / "hooks" / "pre-merge-commit").chmod(0o644)
+    p = git(wt, "land", *args, check=False)
+    assert p.returncode != 0 and "the checks did not run" in p.stderr
+    assert git(repo, "log", "--format=%s", "main").stdout.split() == ["base"]
+
+
+def test_land_check_stops_when_it_cannot_fetch_the_newest_main(repo: Path, tmp_path: Path) -> None:
+    clone = _clone(repo, tmp_path)
+    _check(clone, "true")
+    git(clone, "remote", "set-url", "origin", str(tmp_path / "gone"))
+    p = git(clone, "land", "--check", check=False)
+    assert p.returncode != 0 and "could not fetch origin/main, so nothing was checked" in p.stderr
+
+
+def test_land_check_reaches_the_remote_the_way_the_callers_git_does(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cloud sessions set the address and the password helper in GIT_* variables."""
+    clone = _clone(repo, tmp_path)
+    _check(clone, "true")
+    git(clone, "remote", "set-url", "origin", "fake:/repo")
+    for name, value in {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.{repo}.insteadOf",
+        "GIT_CONFIG_VALUE_0": "fake:/repo",
+    }.items():
+        monkeypatch.setitem(ENV, name, value)
+    p = git(clone, "land", "--check", check=False)
+    assert p.returncode == 0, p.stderr
+
+
+def test_land_check_does_not_sign_and_says_when_a_merge_cannot_be_made(
+    repo: Path, tmp_path: Path
+) -> None:
+    wt = _work_branch(repo, tmp_path)
+    _check(repo, "true")
+    git(repo, "config", "gpg.program", "false")
+    sign = ["-c", "commit.gpgsign=true", "-c", "gpg.format=openpgp"]
+    assert git(wt, *sign, "land", "--check", check=False).returncode == 0
+    p = git(wt, *sign, "land", check=False)
+    assert p.returncode != 0 and "No check has failed" in p.stderr
+
+
+def test_a_stopped_land_check_leaves_no_checkout_behind(repo: Path, tmp_path: Path) -> None:
+    wt = _work_branch(repo, tmp_path)
+    _check(repo, f"touch '{tmp_path}/started'; sleep 30")
+    with subprocess.Popen(
+        [*GIT, "land", "--check"],
+        cwd=wt,
+        env=ENV,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    ) as p:
+        _wait_for(tmp_path / "started")
+        os.killpg(p.pid, signal.SIGTERM)
+    _wait_for(None, lambda: git(repo, "worktree", "list").stdout.count("\n") == 2)
+
+
+def test_a_checkout_of_a_killed_process_is_removed_by_the_next_one(
+    repo: Path, tmp_path: Path
+) -> None:
+    """A process that lives holds the lock, also one that this sandbox cannot see."""
+    wt = _work_branch(repo, tmp_path)
+    _check(repo, "true")
+    left, alive, other = (tmp_path / f"lean-harness-{n}" for n in ("left", "alive", "other"))
+    for folder in (left, alive, other):
+        git(repo, "worktree", "add", "-q", "--detach", str(folder / "tree"))
+    (left / "lock").touch()
+    with (alive / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert git(wt, "land", "--check", check=False).returncode == 0
+    assert not left.exists() and (alive / "tree").exists()
+    assert (other / "tree").exists()  # without a lock file it may not be the gate's
+
+
+def test_a_check_does_not_see_the_merge_around_it(repo: Path, tmp_path: Path) -> None:
+    """git names what it merges in GITHEAD_<sha>. A test that runs git would take it for its own."""
+    wt = _work_branch(repo, tmp_path)
+    _check(repo, "! env | grep -qE '^GIT(HEAD)?_'")
+    p = git(wt, "land", "--check", check=False)
+    assert p.returncode == 0 and "also fails at HEAD" not in p.stderr, p.stderr
+
+
+def _wait_for(path: Path | None, true: Callable[[], bool] | None = None) -> None:
+    for _ in range(100):
+        if path.exists() if path else true():
+            return
+        time.sleep(0.1)
+    raise AssertionError("waited 10 seconds")

@@ -37,6 +37,7 @@ jobs:
         run: uv run pytest -m slow
       - run: "uv run pytest -x -q"
 """
+RUST_COMMITS = "every commit that changes Rust files, and every one on the protected branch"
 NIGHTLY = "on:\n  schedule:\n    - cron: '0 3 * * *'\njobs:\n  n:\n    steps:\n      - run: uv run pyright\n"
 
 
@@ -103,8 +104,8 @@ def test_cargo_fmt_is_a_format_check_only_with_check(repo: Path) -> None:
         "on: push\njobs:\n  t:\n    steps:\n" + "".join(f"      - run: {s}\n" for s in steps)
     )
     assert [(c["kind"], c["cmd"], c["runs"]) for c in checks(repo)["checks"]] == [
-        ("format", "cargo fmt --all -- --check", "every commit"),
-        ("lint", "cargo clippy -- -D warnings", "every commit"),
+        ("format", "cargo fmt --all -- --check", RUST_COMMITS),
+        ("lint", "cargo clippy -- -D warnings", RUST_COMMITS),
         ("test", "cargo test", "on the protected branch and when a branch lands"),
     ]
 
@@ -471,7 +472,7 @@ def test_init_names_the_ci_commands_the_gate_does_not_run_as_ci_does(repo: Path)
         ("uv run coverage run -m pytest", "not run"),
         ("cd backend && pytest", "not run"),
         ("PYTHONPATH=$PWD/src pytest", "not run"),
-        ("pytest tests/integration", "not run: one test command runs"),
+        ("pytest tests/integration", "not run: one pytest command runs"),
         ("npx eslint .", "run without the step's working-directory, env"),
     ]
     shown = "\n".join(cli.describe(repo))

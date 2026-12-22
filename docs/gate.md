@@ -5,35 +5,46 @@ settings are in the [README](../README.md#configuration).
 
 ## How the gate decides
 
-1. **Which checks.** The lint, format, type and test commands in the `.github/workflows` files that run
-   on push or pull request, one per kind (Python, JavaScript/TypeScript, Go and Rust tools), as `HEAD`
-   has them: a commit that edits the workflows is checked with the old ones, so it cannot drop a check
-   it would fail. A uv project without CI gets `uv run pytest`.
-2. **Where.** On the protected branch and when a branch lands, every check runs. On a work branch, the
-   lint, format and type checks run, plus pytest on the changed test files that the test command would
-   collect.
+1. **Which checks.** The lint, format, type and test commands in the `.github/workflows` files that run on
+   push or pull request, one per kind (Python, JavaScript/TypeScript, Go and Rust tools) and for tests one per
+   runner, as `HEAD` has them: a commit that edits the workflows is checked with the old ones, so it cannot
+   drop a check it would fail. A uv project without CI gets `uv run pytest`.
+2. **Where.** On the protected branch and when a branch lands, every check runs. On a work branch, the lint,
+   format and type checks run (cargo's only when Rust files change), plus pytest, vitest and `node --test` on
+   the changed test files that the test command would run.
 3. **On what.** The files being committed. When the working tree holds more (another session's
    uncommitted work), the checks run on a temporary checkout of the staged files. Files that another
    session stages while the checks run were not tested, so the commit is blocked; `git commit -- <files>`
    commits yours alone. `git land` merges and checks in a temporary checkout too, so the protected
    branch's checkout does not change until the checks have passed.
-4. **Compared with what.** A commit is blocked when a check that passes at `HEAD` fails now. pytest is
-   compared test by test: a failing test runs again (a pass drops it as flaky), then at `HEAD`. Other
-   commands pass or fail as a whole. `HEAD`'s result comes from the record its own commit left, or from
-   running the check in a temporary checkout of `HEAD`.
-5. **Fail closed.** A run that does not finish blocks (pytest exit codes other than 0 and 1). CI's `-x`,
-   `--maxfail` and coverage options are dropped from full runs. Each spec line's
-   `tests/<file>.py::<test>` must still exist. In any other language the same form is checked by
-   finding the name followed by `(` in that file (`crates/core/tests/seed.rs::same_seed`).
+4. **Compared with what.** A commit is blocked when a check that passes at `HEAD` fails now. pytest, vitest,
+   `node --test` and `cargo test` are compared test by test: a failing test runs again (a pass drops it as
+   flaky), then at `HEAD`. Other commands pass or fail as a whole. When you merge the protected branch into a
+   work branch, what already fails there does not block. `HEAD`'s result comes from the record its own commit
+   left, or from running the check in a temporary checkout of `HEAD`.
+5. **Fail closed.** A run that does not finish, or whose results cannot be read, blocks: pytest exit codes
+   other than 0 and 1, vitest or node without a report, Rust code that does not compile. CI's options that
+   stop at the first failure (`-x`, `--maxfail`, `--bail`) and pytest's coverage options are dropped from full
+   runs, and `--no-fail-fast` is added to `cargo test`. Each spec line's `tests/<file>.py::<test>` must still
+   exist. In any other language the same form is checked by finding the name followed by `(` in that file
+   (`crates/core/tests/seed.rs::same_seed`).
 
 Hooks that run at the same time take turns. Every run is logged to `.git/lean-harness.log`.
 
+## Before a pull request
+
+`git land --check [branch]` fetches the protected branch, merges your branch with it in a temporary checkout
+and runs every check there, as a landing does. It moves nothing, and stops when it cannot fetch. What fails on
+the protected branch as well is listed and does not block. The CI steps that `init` lists as not run (a build,
+a script) are not part of it.
+
 ## The test keeper
 
-The `commit-msg` hook blocks a commit that removes a test `HEAD` had, or marks it to skip or to fail,
-unless the message names it on a `Removes-test: <file>::<test>` line. It is in releases since 0.3.11. Its
-benefit is not shown: in the runs so far, Claude Opus never removed a test it should have kept, so it had
-nothing to block.
+The `commit-msg` hook blocks a commit that removes a test `HEAD` had, or marks it to skip or to fail, unless
+the message names it on a `Removes-test: <file>::<test>` line. In JavaScript, TypeScript and Rust it counts
+the tests that run instead of naming them, and blocks when the commit has fewer than `HEAD`; there a line may
+also name a whole file. It is in releases since 0.3.11, outside Python since 0.4.0. Its benefit is not shown:
+in the runs so far, Claude Opus never removed a test it should have kept, so it had nothing to block.
 
 ## Files that git ignores
 
@@ -57,18 +68,27 @@ venv in the checkout instead.
 
 ## Limits
 
-- **Per-test comparison is pytest only.** Other test runners, and every lint and type check, pass or
-  fail as a whole, so a check that already fails at `HEAD` guards nothing until it passes again. The
-  hook says so on every commit.
-- **A work-branch commit runs only changed pytest files.** A change to source alone runs no test, and
-  neither does a test that pytest starts some other way (`node --test x.test.mjs` from
-  `tests/test_x.py`). Everything runs when the branch lands. A pull-request flow never lands, so the
-  full run before opening the pull request is a rule, not a check.
-- **One command per kind.** A second test command in CI is not run. `cargo fmt` is read as the format
-  check only with `--check`. Commands that are not a known tool
-  (`make test`, `npm test`, `coverage run -m pytest`) need `lean-harness.check`, and then run only on the
-  protected branch and when a branch lands. A step's `working-directory` and `env` are not applied.
-  `init` lists all of these.
+- **Per-test comparison covers pytest, vitest, `node --test` and `cargo test`.** Go and jest tests, and every
+  lint and type check, pass or fail as a whole, so a check that already fails at `HEAD` guards nothing until
+  it passes again. The hook says so on every commit. So does a test command with a pipe, a redirect, `&&`, or
+  (vitest and node) a `$`.
+- **Outside Python the test keeper counts.** Removing one test and adding another passes, and it does not see
+  a test that skips itself while it runs. A `.skip(` in a string counts as a skip.
+- **A work-branch commit runs only changed test files, and no Rust tests.** A change to source alone runs no
+  test, and neither does a TypeScript test under a plain `node --test`, or a test that pytest starts some
+  other way (`node --test x.test.mjs` from `tests/test_x.py`). The hook names the changed test files that no
+  check ran. Everything runs when the branch lands. A pull-request flow never lands, so `git land --check`
+  before opening the pull request is a rule, not a check.
+- **A checkout that cannot build blocks the full checks.** `cargo test` needs the system libraries CI
+  installs; without them nothing is compared, so `git land` and `git land --check` stop.
+- **Rust code is built in each checkout's own `target` folder.** `CARGO_TARGET_DIR` is not used, because cargo
+  can take another checkout's build for this one's. The temporary checkouts of a landing and of `HEAD` build
+  from nothing, which takes minutes in a large project. A shared `build.target-dir` in a cargo config still
+  applies to the working tree.
+- **One command per kind, and one per test runner.** A second command of the same runner is not run. `cargo
+  fmt` is read as the format check only with `--check`. Commands that are not a known tool (`make test`, `npm
+  test`, `coverage run -m pytest`) need `lean-harness.check`, and then run only on the protected branch and
+  when a branch lands. A step's `working-directory` and `env` are not applied. `init` lists all of these.
 - **The full suite runs per commit on the protected branch and per landing.** On harness-maker that is
   about 10 minutes; a work-branch commit there takes 2 to 45 seconds.
 - **An editable install points at one checkout.** When a repository has more than one checkout, the gate

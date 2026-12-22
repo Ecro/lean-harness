@@ -31,7 +31,7 @@ body:
     attributes:
       label: Versions
       description: The lean-harness release or commit, your operating system, and the git and Python versions.
-      placeholder: lean-harness v0.3.14, Ubuntu 24.04, git 2.43, Python 3.12
+      placeholder: lean-harness v0.4.0, Ubuntu 24.04, git 2.43, Python 3.12
     validations:
       required: true
   - type: input

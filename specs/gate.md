@@ -22,8 +22,8 @@ one form for every language, `<path>::<name>`, the form Python already had, and 
 
 ## `cargo fmt --check` is the format check
 
-- A CI step that runs `cargo fmt` with `--check` is read as the format check and runs on every commit,
-  like `ruff format`. Without `--check` the command rewrites files, so it is not read as a check:
+- A CI step that runs `cargo fmt` with `--check` is read as the format check, like `ruff format`. Without
+  `--check` the command rewrites files, so it is not read as a check:
   `tests/test_checks.py::test_cargo_fmt_is_a_format_check_only_with_check`
 
 ## Sessions that share a checkout do not lose or leak work
@@ -82,23 +82,133 @@ session lose its work or let a regression into the protected branch.
 
 ## Which CI commands are read
 
-- A tool is found behind `uvx`, `uv tool run`, `uv run` options with a value, and leading `NAME=value`
-  words. A pytest command with `$` before the tool is not read, because the gate rebuilds it and would lose
-  the value; nor is any command with `${{` there: `tests/test_checks.py::test_a_command_the_shell_fills_in_before_the_tool_is_shown_not_run`,
+- A tool is found behind `uvx`, `uv tool run`, `uv run` options with a value, and leading `NAME=value` words.
+  A pytest command with `$` before the tool is not read, because the gate rebuilds it and would lose the
+  value; nor is any command with `${{` anywhere, which only CI can fill in:
+  `tests/test_checks.py::test_a_command_the_shell_fills_in_before_the_tool_is_shown_not_run`,
   `tests/test_checks.py::test_more_ways_to_call_a_tool_are_read`,
   `tests/test_checks.py::test_a_variable_before_pytest_stays_a_variable`
 - `a && b` is read as two commands when both are checks:
   `tests/test_checks.py::test_a_chain_of_checks_is_read_as_each_of_them`. Checks of one kind stay
   together, except pytest: `tests/test_checks.py::test_checks_of_one_kind_in_a_chain_stay_together`
+- One command runs per kind of check, and for tests one per runner, so `cargo test` does not leave out vitest:
+  `tests/test_other_runners.py::test_one_command_per_test_runner_is_read_from_ci`
 - `init` shows what looks like a check and is not run, or is run without the step's `working-directory`
   or `env`. A silent miss reads as "covered":
   `tests/test_checks.py::test_init_names_the_ci_commands_the_gate_does_not_run_as_ci_does`
+
+## Tests outside Python are compared one by one
+
+Decision (owner, 2026-12-22): the gate must work on TypeScript and Rust projects that go in through pull
+requests. Reason: most of the owner's work is in such projects, where one old failure made the whole suite
+guard nothing. There is still no parser per language: the gate reads the results the runner itself prints
+(vitest's JUnit file, node's TAP output, `cargo test`'s lists).
+
+- A test that fails now and not at `HEAD` blocks, also when others already failed, and is named:
+  `tests/test_other_runners.py::test_a_vitest_regression_blocks_on_main_while_another_test_already_fails`,
+  `tests/test_other_runners.py::test_a_node_regression_blocks_while_another_test_already_fails`,
+  `tests/test_other_runners.py::test_a_cargo_regression_blocks_while_another_test_already_fails`
+- Tests with one name are told apart by how many of them fail:
+  `tests/test_other_runners.py::test_a_failure_with_a_name_that_already_fails_is_still_new`
+- As with pytest, a pass on the re-run drops a flaky failure, and renaming a file does not make its old
+  failures new: `tests/test_other_runners.py::test_a_flaky_vitest_test_does_not_block`,
+  `tests/test_other_runners.py::test_a_renamed_vitest_file_keeps_its_old_failures`,
+  `tests/test_other_runners.py::test_a_renamed_cargo_test_file_keeps_its_old_failures`
+- A failure that takes another form on the re-run (an assertion, then a crash) is not flaky:
+  `tests/test_other_runners.py::test_a_failure_that_changes_its_form_on_the_rerun_is_not_flaky`
+- A test that is flaky at `HEAD` is not recorded as failing there:
+  `tests/test_other_runners.py::test_a_test_that_is_flaky_at_head_is_not_recorded_as_failing_there`
+- A cargo test program that crashes counts as a failure of its own, however cargo prints it:
+  `tests/test_other_runners.py::test_a_crash_is_seen_however_cargo_prints_it`
+- A failure whose name holds the path of the checkout is the same failure in another checkout:
+  `tests/test_other_runners.py::test_an_old_failure_named_by_its_place_is_old`
+- Each checkout builds Rust code in its own `target` folder; a `CARGO_TARGET_DIR` that checkouts share is not
+  used. A temporary checkout's folder is beside it, where no linter finds it
+  (`tests/test_other_runners.py::test_the_build_of_a_landing_is_not_in_the_checkout`). Reason: cargo took
+  `HEAD`'s newer build for the edited code's, so the second try of a broken commit passed:
+  `tests/test_other_runners.py::test_checkouts_that_share_a_cargo_target_folder_test_their_own_code`
+- Output that is not UTF-8 does not stop the gate:
+  `tests/test_other_runners.py::test_output_that_is_not_utf8_does_not_stop_the_gate`
+- Results that cannot be read block, also when `HEAD` has none either, and so does code that does not compile:
+  `tests/test_other_runners.py::test_a_run_without_a_readable_result_blocks_also_when_head_has_none`,
+  `tests/test_other_runners.py::test_code_that_does_not_compile_blocks`
+- A run that fails without a failing test (an error outside any test) counts as one failure of its own:
+  `tests/test_other_runners.py::test_a_run_that_fails_without_a_failing_test_blocks`
+- The gate sets the reporters and drops `--bail`, and runs vitest and node with `CI=true`, so that a missing
+  snapshot fails as it does in CI:
+  `tests/test_other_runners.py::test_the_gate_replaces_reporters_and_stop_early_options_of_ci`
+- A command with a pipe, a redirect or `&&` still passes or fails as a whole, because there is no place to add
+  an argument, and so does a vitest or node command with a `$`, whose value would be lost:
+  `tests/test_other_runners.py::test_a_command_the_gate_cannot_add_to_passes_or_fails_as_a_whole`,
+  `tests/test_other_runners.py::test_a_command_with_a_shell_variable_is_not_rebuilt`
+- On a work branch the vitest and node test files that a commit changes run, when CI's command would run them:
+  `tests/test_other_runners.py::test_a_work_branch_commit_runs_the_vitest_files_it_changes`,
+  `tests/test_other_runners.py::test_a_work_branch_commit_runs_the_node_test_files_it_changes`,
+  `tests/test_other_runners.py::test_a_changed_node_test_is_found_as_node_finds_it`. A word after an option is
+  taken for its value and not for a file filter, because a wrong filter would leave a changed file out without
+  a word: `tests/test_other_runners.py::test_the_value_of_an_option_does_not_leave_out_a_changed_file`
+- Merging the protected branch (or a remote's copy of it) into a work branch passes what already fails there,
+  for tests and for whole commands. What only the merge breaks blocks, and so does what any other merged
+  branch brings:
+  `tests/test_other_runners.py::test_merging_main_into_a_work_branch_passes_what_main_already_fails`
+- On a work branch cargo's lint and format checks run only when the commit changes Rust files, and its tests
+  do not run, because compiling takes minutes:
+  `tests/test_other_runners.py::test_cargo_checks_run_on_a_work_branch_only_when_rust_files_change`,
+  `tests/test_other_runners.py::test_a_chain_that_starts_with_cargo_runs_on_every_commit`
+
+## Tests outside Python are kept by number
+
+Decision (owner, 2026-12-22, in the approved plan): count tests, do not name them. Reason: names would need a
+parser per language.
+
+- In JavaScript, TypeScript and Rust a commit may not have fewer tests that run than `HEAD` had, over all its
+  files and per language. Deleted, commented-out, `skip`, `only`, `todo` and `#[ignore]` tests do not run:
+  `tests/test_tests_kept.py::test_a_dropped_test_outside_python_blocks`
+- `skipIf`, `runIf` and `cfg_attr(..., ignore)` tests run under a condition. Removing one is a loss, and so is
+  putting a condition on a test that had none:
+  `tests/test_tests_kept.py::test_a_removed_conditional_test_outside_python_blocks`
+- Switching off a group (`describe.skip`) or all tests but one (`.only`) blocks, however many tests the commit
+  adds: `tests/test_tests_kept.py::test_switching_off_a_group_is_not_made_up_for_by_new_tests`
+- Renamed and moved tests, and new tests that are skipped, pass:
+  `tests/test_tests_kept.py::test_renamed_moved_and_new_skipped_tests_outside_python_pass`
+- Each `Removes-test: <file>::<test>` line allows one test, and `Removes-test: <file>` a whole file:
+  `tests/test_tests_kept.py::test_a_removed_test_file_outside_python_needs_its_name_in_the_message`
+
+## `git land --check` is the full check before a pull request
+
+Decision (owner, 2026-12-04 and 2026-12-22): no pre-push hook; one command that the rules name.
+
+- It runs every check on the branch merged with the newest protected branch, fetched from the remote, in a
+  temporary checkout. No branch and no file in the checkout changes, and it says so when uncommitted changes
+  are left out:
+  `tests/test_shared_checkout.py::test_land_check_runs_everything_on_the_merge_with_the_newest_main_and_moves_nothing`
+- A conflict is named: `tests/test_shared_checkout.py::test_land_check_names_a_conflict_with_main`
+- It stops when it cannot fetch the newest protected branch, because an old copy could pass where the newest
+  does not: `tests/test_shared_checkout.py::test_land_check_stops_when_it_cannot_fetch_the_newest_main`. It
+  reaches the remote with the caller's own git settings:
+  `tests/test_shared_checkout.py::test_land_check_reaches_the_remote_the_way_the_callers_git_does`
+- The branch is resolved before the temporary checkout is made (there `HEAD` is the main branch), here and in
+  a landing: `tests/test_shared_checkout.py::test_land_resolves_the_branch_before_it_leaves_the_checkout`
+- The checks do not see the variables git sets for the merge around them:
+  `tests/test_shared_checkout.py::test_a_check_does_not_see_the_merge_around_it`
+- Neither passes when the checks did not run, for example because the hook is missing:
+  `tests/test_shared_checkout.py::test_land_does_not_pass_when_the_checks_did_not_run`
+- Its merge is thrown away, so it is not signed. A merge that git cannot commit is not reported as a failed
+  check: `tests/test_shared_checkout.py::test_land_check_does_not_sign_and_says_when_a_merge_cannot_be_made`
+- A run that is stopped removes its temporary checkout, and the next one removes those of killed processes,
+  which it knows by a lock they no longer hold:
+  `tests/test_shared_checkout.py::test_a_stopped_land_check_leaves_no_checkout_behind`,
+  `tests/test_shared_checkout.py::test_a_checkout_of_a_killed_process_is_removed_by_the_next_one`
+- Without a remote it uses the local protected branch:
+  `tests/test_shared_checkout.py::test_land_check_without_a_remote_uses_the_local_main`
+- A shallow clone that shares no commit with the protected branch is told to fetch the rest:
+  `tests/test_shared_checkout.py::test_land_check_in_a_shallow_clone_says_what_is_missing`
 
 ## Not covered yet
 
 When the working tree holds nothing but the commit, the checks run in it. An edit that another session
 makes there during the run, without `git add`, can change their result; the commit itself is not changed.
 
-
-Keeping the tests `HEAD` had, and comparing failures test by test, read Python only. One command per
-kind is chosen from CI, so a project with `cargo test` and `pytest` runs only the first.
+Go and jest tests pass or fail as a whole, and Go tests are not counted. A commit that removes one JavaScript
+or Rust test and adds another keeps the number, so it passes. Nothing makes an agent run `git land --check`;
+it is a rule.
