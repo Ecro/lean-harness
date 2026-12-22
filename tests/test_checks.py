@@ -411,3 +411,137 @@ def test_a_worktree_branch_lands_when_tests_read_a_submodule(repo: Path, tmp_pat
     land = git(wt, "land", check=False, env=env)
     assert land.returncode == 0, land.stderr
     assert (repo / "b.txt").exists()
+
+
+def _ci(repo: Path, *steps: str) -> dict:
+    """What the gate reads from a workflow with these steps (each the text after `- `)."""
+    wf = repo / ".github" / "workflows"
+    wf.mkdir(parents=True, exist_ok=True)
+    body = "".join("      - " + s.replace("\n", "\n        ") + "\n" for s in steps)
+    (wf / "ci.yml").write_text("on: push\njobs:\n  t:\n    steps:\n" + body)
+    return checks(repo)
+
+
+@pytest.mark.parametrize(
+    ("command", "kind", "runs"),
+    [
+        ("uvx ruff check .", "lint", "uvx ruff check ."),
+        ("uvx ruff@0.6.9 format --check .", "format", "uvx ruff@0.6.9 format --check ."),
+        ("uv tool run mypy src", "type", "uv tool run mypy src"),
+        ("uv run --group test pytest -q", "test", "uv run --frozen --group test pytest -q"),
+        ("uv run --with pytest-cov pytest", "test", "uv run --frozen --with pytest-cov pytest"),
+        ("uv run --python 3.12 -m pytest", "test", "uv run --frozen --python 3.12 -m pytest"),
+        ("PYTHONPATH=src pytest", "test", "PYTHONPATH=src uv run --frozen pytest"),
+        ("A='b c' uv run mypy .", "type", "A='b c' uv run --frozen mypy ."),
+    ],
+)
+def test_more_ways_to_call_a_tool_are_read(repo: Path, command: str, kind: str, runs: str) -> None:
+    (repo / "uv.lock").write_text("")
+    got = _ci(repo, f"run: {command}")
+    assert [(c["kind"], c["cmd"]) for c in got["checks"]] == [(kind, runs)]
+    assert got["unread"] == []
+
+
+def test_a_chain_of_checks_is_read_as_each_of_them(repo: Path) -> None:
+    got = _ci(repo, "run: ruff check . && ruff format --check . && pytest")
+    assert [(c["kind"], c["cmd"]) for c in got["checks"]] == [
+        ("lint", "ruff check ."),
+        ("format", "ruff format --check ."),
+        ("test", "pytest"),
+    ]
+
+
+def test_init_names_the_ci_commands_the_gate_does_not_run_as_ci_does(repo: Path) -> None:
+    got = _ci(
+        repo,
+        "run: pip install ruff pytest",
+        "run: npm ci",
+        "run: npm test",
+        "run: uv run coverage run -m pytest",
+        "run: cd backend && pytest",
+        "run: PYTHONPATH=$PWD/src pytest",
+        "run: pytest tests/unit",
+        "run: pytest tests/integration",
+        "run: pytest tests/unit",
+        "run: npx eslint .\nworking-directory: web\nenv:\n  CI: 1",
+    )
+    assert [c["cmd"] for c in got["checks"]] == ["pytest tests/unit", "npx eslint ."]
+    assert [(u["cmd"], u["why"]) for u in got["unread"]] == [
+        ("npm test", "not run"),
+        ("uv run coverage run -m pytest", "not run"),
+        ("cd backend && pytest", "not run"),
+        ("PYTHONPATH=$PWD/src pytest", "not run"),
+        ("pytest tests/integration", "not run: one test command runs"),
+        ("npx eslint .", "run without the step's working-directory, env"),
+    ]
+    shown = "\n".join(cli.describe(repo))
+    assert "npm test  (not run)" in shown and "lean-harness.check" in shown
+    git(repo, "config", "lean-harness.check", "npm test")  # the owner's own list: nothing to say
+    assert checks(repo)["unread"] == []
+
+
+def test_init_with_nothing_to_run_names_the_ci_commands_it_cannot_read(repo: Path) -> None:
+    _ci(repo, "run: npm test")
+    with pytest.raises(SystemExit, match="npm test"):
+        cli.init(repo)
+
+
+def test_a_variable_before_pytest_stays_a_variable(repo: Path, tmp_path: Path) -> None:
+    """The gate rebuilds a pytest command; a quoted `'A=b c'` would be run as a program."""
+    env = _gate(repo, tmp_path, "A='b c' pytest -x")
+    (tmp_path / "bin" / "pytest").write_text(
+        f'#!/bin/sh\necho "$A|$*" >> {tmp_path}/args\nexit 0\n'
+    )
+    (tmp_path / "bin" / "pytest").chmod(0o755)
+    p = _commit(repo, env, "b.txt")
+    assert p.returncode == 0, p.stderr
+    assert (tmp_path / "args").read_text().startswith("b c|-q ")
+
+
+def test_checks_of_one_kind_in_a_chain_stay_together(repo: Path) -> None:
+    """Splitting `mypy src && mypy tests` would drop the second, since one type command runs."""
+    (repo / "uv.lock").write_text("")
+    got = _ci(repo, "run: mypy src && ruff check . && mypy tests && pytest a && pytest b")
+    assert [(c["kind"], c["cmd"]) for c in got["checks"]] == [
+        ("type", "uv run --frozen mypy src && uv run --frozen mypy tests"),
+        ("lint", "uv run --frozen ruff check ."),
+        ("test", "uv run --frozen pytest a"),
+    ]
+    assert [u["cmd"] for u in got["unread"]] == ["pytest b"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "uv run --python $V pytest",
+        "uv run --python=${{matrix.python}} pytest",
+        "uvx --python=${{matrix.python}} mypy .",
+    ],
+)
+def test_a_command_the_shell_fills_in_before_the_tool_is_shown_not_run(
+    repo: Path, command: str
+) -> None:
+    got = _ci(repo, "run: ruff check .", f"run: {command}")
+    assert [c["cmd"] for c in got["checks"]] == ["ruff check ."]
+    assert got["unread"] == [{"cmd": command, "why": "not run"}]
+
+
+def test_a_variable_before_another_tool_leaves_it_a_check_on_every_commit(repo: Path) -> None:
+    """Only a pytest command is rebuilt; the others reach the shell as they are."""
+    git(repo, "config", "lean-harness.check", 'uv run --project "$PWD" ruff check .')
+    (got,) = checks(repo)["checks"]
+    assert (got["kind"], got["runs"]) == ("lint", "every commit")
+
+
+@pytest.mark.parametrize("first", ["#!/usr/bin/env python3", "#!/no/such/python", "#!/bin/sh"])
+def test_any_script_can_be_a_check_in_a_temporary_checkout(
+    repo: Path, tmp_path: Path, first: str
+) -> None:
+    """The gate sets up Python for a check there; a check need not be Python, or even start."""
+    env = _gate(repo, tmp_path, "mytool || true")
+    (tmp_path / "bin" / "mytool").write_text(f"{first}\n")
+    (tmp_path / "bin" / "mytool").chmod(0o755)
+    (repo / "theirs.txt").write_text("x\n")
+    p = _commit(repo, env, "b.txt")
+    assert p.returncode == 0, p.stderr
+    assert "the staged files" in p.stderr

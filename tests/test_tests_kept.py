@@ -155,3 +155,19 @@ def test_merge_is_not_checked_again(tmp_path: Path) -> None:
         text=True,
     )
     assert p.returncode == 0, p.stderr
+
+
+def test_a_test_in_a_file_with_a_non_ascii_name_is_kept(tmp_path: Path) -> None:
+    """git quotes such a path unless asked not to, and the quoted path matched no test file."""
+    repo = _repo(tmp_path)
+    name = "tests/test_요금.py"
+    assert _commit(repo, {name: "def test_fee():\n    assert 1\n"})[0] == 0
+    rc, err = _commit(repo, {name: None})
+    assert rc == 1 and f"{name}::test_fee (removed)" in err
+
+
+def test_a_renamed_file_keeps_its_tests(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    subprocess.run(["git", "mv", "tests/test_x.py", "tests/test_요금.py"], cwd=repo, check=True)
+    rc, err = _commit(repo, {"tests/test_요금.py": BASE.replace("def test_b", "def helper")})
+    assert rc == 1 and "test_b (removed)" in err and "test_a" not in err

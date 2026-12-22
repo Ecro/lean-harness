@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""lean-harness gate. Installed as three git hooks, plus `git land` (an alias `init` adds):
+"""lean-harness gate. Installed as four git hooks, plus `git land` (an alias `init` adds):
 - pre-commit and pre-merge-commit run the project's checks and block a commit when a check that
   passes at HEAD fails in the commit. When the working tree holds anything the commit leaves out
   (another session's uncommitted work, say), the checks run on a temporary checkout of the staged
@@ -13,6 +13,7 @@
   are re-run once to drop flaky ones); other commands pass or fail as a whole. HEAD's result comes
   from the record of HEAD's own commit, or else from running the check in a temporary checkout of
   HEAD (`lean-harness.setup`, or `npm ci` and the like from the lockfile, prepares it).
+  Files staged while the checks run were not tested, so they block.
   Every spec line that names `tests/x.py::test` (any language: `tests/x.rs::test`) must name a
   real test. A run that did not finish blocks. An allowed commit's tree and results are recorded.
 - commit-msg: a commit may not remove a test that existed at HEAD, or mark it to skip or to fail,
@@ -21,19 +22,35 @@
 - reference-transaction: the protected branch (`git config lean-harness.branch`, else main and
   master) only moves to a tree that passed the full checks, back to one of its ancestors, or to a
   commit that came from a remote. A fast-forward of an untested tip is refused.
-- `git land [branch]` merges a work branch into the protected branch where it is checked out,
-  with --no-ff, so the full checks run on the merged tree."""
+- `git land [branch]` merges a work branch into the protected branch with --no-ff in a temporary
+  checkout, where the full checks run on the merged tree, and then fast-forwards the checkout that
+  has the protected branch to that merge. Until then nothing changes there, so work that other
+  sessions edit or stage in it stays as it is."""
 import fcntl, fnmatch, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 def git(*a, cwd=None):
-    return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True).stdout.strip()
+    return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True,
+                          errors="surrogateescape").stdout.strip()  # a file name may be any bytes
 
 top = git("rev-parse", "--show-toplevel")
 common = os.path.join(top, git("rev-parse", "--git-common-dir", cwd=top))
 TESTED = os.path.join(common, "lean-harness-tested")
 ZERO = re.compile(r"^0+$")
+LANDING = os.environ.pop("LEAN_HARNESS_LANDING", "")  # set by `git land`: the branch landed on
 env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "VIRTUAL_ENV"}
+
+def paths(*a, cwd=top):
+    """The file names a git command with `-z` prints. Without `-z` git quotes a name that is not
+    plain ASCII, and the quoted name matches no file."""
+    return [p for p in git(*a, cwd=cwd).split("\0") if p]
+
+def changes():
+    """(status letter, path at HEAD, path in the commit) for every file the commit changes."""
+    fields = iter(paths("diff", "--cached", "--name-status", "-M", "-z", "HEAD"))
+    for status in fields:
+        old = next(fields)
+        yield status[0], old, next(fields) if status[0] in "RC" else old
 
 def protected():
     named = git("config", "--get", "lean-harness.branch", cwd=top)
@@ -55,9 +72,28 @@ def records():
 KINDS = {"pytest": "test", "cargo": "test", "go": "test", "vitest": "test", "jest": "test",
          "mypy": "type", "tsc": "type", "pyright": "type", "ruff": "lint", "eslint": "lint",
          "flake8": "lint", "pylint": "lint", "prettier": "format", "black": "format"}
-RUNNERS = (("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("pdm", "run"), ("hatch", "run"),
-           ("npx",), ("pnpm", "exec"), ("yarn", "exec"), ("bunx",))
+RUNNERS = (("uv", "run"), ("uv", "tool", "run"), ("uvx",), ("poetry", "run"), ("pipenv", "run"),
+           ("pdm", "run"), ("hatch", "run"), ("npx",), ("pnpm", "exec"), ("yarn", "exec"), ("bunx",))
 PYTHON_TOOLS = {"pytest", "mypy", "ruff", "black", "flake8", "pylint", "python", "python3"}
+# Options of `uv run` and `uvx` whose value is the next word: `uv run --group test pytest`
+UV_VALUE = {"--group", "--only-group", "--no-group", "--extra", "--no-extra", "--with", "-w",
+            "--with-editable", "--with-requirements", "--from", "--python", "-p", "--package",
+            "--project", "--env-file", "--index", "--default-index", "--index-url", "-i",
+            "--extra-index-url", "--find-links", "-f", "--config-file", "--cache-dir", "--color",
+            "--refresh-package", "--reinstall-package", "--upgrade-package", "-P", "--resolution",
+            "--prerelease", "--exclude-newer", "--python-platform", "--constraints", "--overrides"}
+ASSIGN = re.compile(r"^[A-Za-z_]\w*=")
+LEADING = re.compile(r"""(?:[A-Za-z_]\w*=(?:'[^']*'|"[^"]*"|[^\s'"])*\s+)*""")  # `A=b pytest`
+
+def name_of(word):
+    """`.venv/bin/pytest` is pytest, and `ruff@0.6.9` is ruff."""
+    return word.rsplit("/", 1)[-1].split("@")[0]
+
+def join(t):
+    """shlex.join, which would quote a leading `A='b c'` into the name of a program."""
+    n = next((k for k, a in enumerate(t) if not ASSIGN.match(a)), len(t))
+    pairs = [a.split("=", 1) for a in t[:n]]
+    return " ".join([f"{k}={shlex.quote(v)}" for k, v in pairs] + [shlex.quote(a) for a in t[n:]])
 
 def tool(cmd):
     """(kind, index of the tool's token) for a verification command, else (None, None)."""
@@ -66,20 +102,26 @@ def tool(cmd):
     except ValueError:
         return None, None
     i, moved = 0, True
+    while i < len(t) and ASSIGN.match(t[i]):  # `PYTHONPATH=src pytest`
+        i += 1
     while moved and i < len(t):
         moved = False
         for p in RUNNERS:
             if tuple(t[i:i + len(p)]) == p:
                 i += len(p)
                 while i < len(t) and t[i].startswith("-"):  # `uv run --frozen pytest`
-                    i += 1
+                    if p[0] in ("uv", "uvx") and t[i].split("=")[0] == "--directory":
+                        return None, None  # runs somewhere else
+                    i += 2 if p[0] in ("uv", "uvx") and t[i] in UV_VALUE else 1
                 moved = True
         if re.fullmatch(r"python(3[.\d]*)?", t[i].rsplit("/", 1)[-1] if i < len(t) else "") \
                 and t[i + 1:i + 2] == ["-m"]:
             i, moved = i + 2, True
-    if i >= len(t):
+    if i >= len(t) or any("${{" in a for a in t[:i]):  # CI fills it in before the shell sees it
         return None, None
-    head, verb = t[i].rsplit("/", 1)[-1], (t[i + 1:i + 2] or [""])[0]
+    if name_of(t[i]) == "pytest" and any(c in a for a in t[:i] for c in "$`"):
+        return None, None  # `--python $V`: the gate rebuilds a pytest command, which would lose it
+    head, verb = name_of(t[i]), (t[i + 1:i + 2] or [""])[0]
     if head == "ruff":
         return ("format" if verb == "format" else "lint"), i
     if head == "go":
@@ -107,7 +149,8 @@ def indent(line):
     return len(line) - len(line.lstrip())
 
 def run_steps(lines):
-    """(command, continue-on-error) for every `run:` in a workflow, without a YAML library."""
+    """(command, continue-on-error, the step's `working-directory` and `env` keys, which the gate
+    does not apply) for every `run:` in a workflow, without a YAML library."""
     for n, line in enumerate(lines):
         m = re.match(r"^(\s*)(-\s+)?run:\s*(.*)$", line)
         if not m:
@@ -127,6 +170,8 @@ def run_steps(lines):
                                      and indent(lines[k]) < key), n)
         end = next((k for k in range(start + 1, len(lines)) if lines[k].strip()
                     and indent(lines[k]) <= indent(lines[start])), len(lines))
+        keys = [re.match(r"^(\s*)(-\s+)?(working-directory|env):", s) for s in lines[start:end]]
+        aside = [k[3] for k in keys if k and len(k[1]) + len(k[2] or "") == key]
         coe = any(re.match(r"^\s*(-\s+)?continue-on-error:\s*true\b", s) for s in lines[start:end])
         cmd = ""
         for part in body:
@@ -135,19 +180,21 @@ def run_steps(lines):
             if part.endswith("\\"):
                 cmd += part[:-1].strip() + " "
                 continue
-            yield (cmd + part).strip(), coe
+            yield (cmd + part).strip(), coe, aside
             cmd = ""
         if cmd.strip():
-            yield cmd.strip(), coe
+            yield cmd.strip(), coe, aside
 
 def local(cmd):
     """CI runs a tool after installing it; here a uv project runs it through `uv run --frozen`."""
     if not os.path.exists(os.path.join(top, "uv.lock")):
         return cmd
+    before = LEADING.match(cmd)[0]
+    cmd = cmd[len(before):]
     t = cmd.split()
     if t[:2] == ["uv", "run"]:
-        return cmd if "--frozen" in t else "uv run --frozen " + cmd[len("uv run "):]
-    return "uv run --frozen " + cmd if t and t[0] in PYTHON_TOOLS else cmd
+        return before + (cmd if "--frozen" in t else "uv run --frozen " + cmd[len("uv run "):])
+    return before + ("uv run --frozen " + cmd if t and t[0] in PYTHON_TOOLS else cmd)
 
 WORKFLOWS = ".github/workflows"
 
@@ -162,6 +209,55 @@ def workflows(rev):
     wf = Path(top, WORKFLOWS)
     return [f.read_text("utf-8", "replace") for f in sorted(wf.glob("*.y*ml"))] if wf.is_dir() else []
 
+CHECK_WORDS = {*KINDS, "test", "tests", "lint", "check", "typecheck", "format", "coverage", "tox",
+               "nox", "ty", "biome", "oxlint", "nextest", "clippy", "unittest"}
+
+def looks_like_a_check(cmd):
+    """A guess for `init` to show the owner, so it only has to be useful: `npm test`, `make lint`."""
+    words = [w for w in cmd.split() if not w.startswith("-") and not ASSIGN.match(w)][:6]
+    if not words or words[0] in ("test", "[", "[[", "if", "echo") or {"install", "add"} & set(words):
+        return False
+    return any(p in CHECK_WORDS for w in words for p in re.split(r"[:./@_-]", w.lower()))
+
+def split_checks(line):
+    """[(command, how it runs here)] for a CI line. `ruff check . && pytest` holds two checks. Those
+    of one kind stay together, since one command per kind runs; but each pytest is on its own,
+    because the gate adds arguments to it."""
+    parts = [p.strip() for p in line.split("&&")]
+    if len(parts) == 1 or not all(tool(p)[0] for p in parts):
+        return [(line, local(line))]
+    out = []
+    for p in parts:
+        same = None if is_pytest(p) else next(
+            (k for k, (cmd, _) in enumerate(out) if tool(cmd)[0] == tool(p)[0] and not is_pytest(cmd)), None)
+        if same is None:
+            out.append((p, local(p)))
+        else:
+            out[same] = (f"{out[same][0]} && {p}", f"{out[same][1]} && {local(p)}")
+    return out
+
+def from_ci(rev):
+    """The command per kind that the CI workflows run, and [(command, why)] for those that look
+    like checks and that the gate does not run, or not the way CI does."""
+    chosen, unread = {}, []
+    for text in workflows(rev):
+        lines = text.splitlines()
+        if not triggers(lines) & {"push", "pull_request"}:
+            continue
+        for line, coe, aside in run_steps(lines):
+            if coe:
+                continue
+            for cmd, runs in split_checks(line):
+                kind = tool(cmd)[0]
+                if not kind:
+                    if looks_like_a_check(cmd):
+                        unread.append((cmd, "not run"))
+                elif chosen.setdefault(kind, runs) != runs:
+                    unread.append((cmd, f"not run: one {kind} command runs"))
+                elif aside:
+                    unread.append((cmd, f"run without the step's {', '.join(aside)}"))
+    return chosen, list(dict.fromkeys(unread))
+
 def checks(rev=None):
     """The commands to run. The gate passes rev="HEAD": a commit that edits the CI workflows (drops
     a test step, say) is checked with the workflows it started from, not the ones it brings."""
@@ -169,14 +265,7 @@ def checks(rev=None):
                   if c.strip()]
     if configured:
         return configured, "git config lean-harness.check"
-    chosen = {}
-    for text in workflows(rev):
-        lines = text.splitlines()
-        if triggers(lines) & {"push", "pull_request"}:
-            for cmd, coe in run_steps(lines):
-                kind = tool(cmd)[0]
-                if kind and not coe:
-                    chosen.setdefault(kind, local(cmd))
+    chosen = from_ci(rev)[0]
     if chosen:
         return list(chosen.values()), "CI workflows"
     if os.path.exists(os.path.join(top, "uv.lock")):
@@ -218,7 +307,7 @@ def missing_why(exe):
 
 def is_pytest(cmd):
     kind, i = tool(cmd)
-    return kind == "test" and shlex.split(cmd)[i].rsplit("/", 1)[-1] == "pytest"
+    return kind == "test" and name_of(shlex.split(cmd)[i]) == "pytest"
 
 if sys.argv[1:2] == ["checks"]:  # what `lean-harness init` shows
     cmds, source = checks()
@@ -227,11 +316,14 @@ if sys.argv[1:2] == ["checks"]:  # what `lean-harness init` shows
          else "changed test files on every commit, all on the protected branch and when a branch "
          "lands" if is_pytest(c) else "on the protected branch and when a branch lands",
          **({"missing": missing(c)} if missing(c) else {})}
-        for c in cmds]}))
+        for c in cmds], "unread": [] if source == "git config lean-harness.check" else
+        [{"cmd": c, "why": why} for c, why in from_ci(None)[1]]}))
     sys.exit(0)
 
 # ---------------------------------------------------------------- git land
 if sys.argv[1:2] == ["land"]:
+    for k in [k for k in os.environ if k.startswith("GIT_") and k != "GIT_CONFIG_PARAMETERS"]:
+        del os.environ[k]  # the alias passes the caller's GIT_DIR, which would win over any cwd
     branch = (sys.argv[2:3] or [git("symbolic-ref", "--short", "-q", "HEAD", cwd=top)])[0]
     targets = protected()
     where = None
@@ -255,19 +347,69 @@ if sys.argv[1:2] == ["land"]:
     if merging():
         sys.exit(f"[lean-harness] land: a merge that git land did not start is in progress in {where}; "
                  "ask the owner to finish or abort it.")
-    print(f"[lean-harness] merging {branch} into the checkout at {where}; the full checks run on "
-          "the merged tree (this can take minutes)...", file=sys.stderr, flush=True)
+    def say(text):
+        print(f"[lean-harness] {text}", file=sys.stderr, flush=True)
     keep = {k: os.environ[k] for k in ("GIT_CONFIG_PARAMETERS",) if k in os.environ}  # `git -c`
-    rc = subprocess.run(["git", "merge", "--no-ff", "--no-edit", branch], cwd=where,
-                        env={**env, **keep}).returncode
-    if rc:
-        if merging():  # a blocked or conflicted merge must not stay behind in a checkout others share
-            subprocess.run(["git", "merge", "--abort"], cwd=where, env=env, capture_output=True)
-        print(f"[lean-harness] land did not finish and was undone, so {where} is as it was. If the "
-              "checks blocked it, fix that on your branch, commit, and run `git land` again. If the "
-              f"merge had conflicts, run `git merge {onto}` on "
-              "your branch, resolve them there, commit, and run `git land` again.", file=sys.stderr)
-    sys.exit(rc)
+    hooks = os.path.dirname(os.path.abspath(sys.argv[0]))  # a relative core.hooksPath may be missing there
+    title = f"Merge branch '{branch}'" + ("" if onto in ("main", "master") else f" into {onto}")
+    for _ in range(3):
+        tip = git("rev-parse", f"refs/heads/{onto}", cwd=where)
+        ours = {*paths("diff", "--name-only", "--no-renames", "-z", "HEAD", cwd=where),
+                *paths("ls-files", "--others", "--exclude-standard", "-z", cwd=where)}
+        both = sorted(ours & {*paths("diff", "--name-only", "--no-renames", "-z", f"{tip}...{branch}")})
+        if both:
+            sys.exit(f"[lean-harness] land: {where} has uncommitted changes to files that {branch} also "
+                     f"changes, so it cannot land yet and nothing was changed: {', '.join(both[:10])}. "
+                     "They may be another session's work: leave them, and tell the owner.")
+        say(f"merging {branch} into {onto} in a temporary checkout; the full checks run on the merged "
+            "tree (this can take minutes)...")
+        tmp = tempfile.mkdtemp(prefix="lean-harness-")
+        tree = os.path.join(tmp, "tree")
+        try:
+            p = subprocess.run(["git", "worktree", "add", "-q", "--detach", tree, tip], cwd=where,
+                               env=env, capture_output=True, text=True)
+            if p.returncode:
+                sys.exit(f"[lean-harness] land: could not make a temporary checkout:\n{p.stderr}")
+            rc = subprocess.run(["git", "-c", f"core.hooksPath={hooks}", "merge", "--no-ff", "-m", title,
+                                 branch], cwd=tree, env={**env, **keep, "LEAN_HARNESS_LANDING": onto}).returncode
+            conflicts = paths("diff", "--name-only", "--diff-filter=U", "-z", cwd=tree)
+            merged = git("rev-parse", "HEAD", cwd=tree)
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", tree], cwd=where, env=env,
+                           capture_output=True)
+            shutil.rmtree(tmp, ignore_errors=True)
+        if conflicts:
+            say(f"land did not finish, and {where} was not changed. The merge has conflicts: run "
+                f"`git merge {onto}` on your branch, resolve them there, commit, and run `git land` again.")
+        elif rc:
+            say(f"land did not finish, and {where} was not changed. If the checks blocked it, fix that "
+                "on your branch, commit, and run `git land` again. They ran in a fresh checkout: a "
+                "git-ignored file they need has to be made there by `git config lean-harness.setup "
+                "\"<command>\"`.")
+        if rc:
+            sys.exit(rc)
+        if merged == tip:
+            say(f"{branch} is already in {onto}; nothing to land.")
+            sys.exit(0)
+        with open(os.path.join(common, "lean-harness.lock"), "w") as lock:  # no checks run there now
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            there = git("symbolic-ref", "-q", "HEAD", cwd=where)
+            if there != f"refs/heads/{onto}":  # the merge would move whatever is checked out there now
+                sys.exit(f"[lean-harness] land: the checks passed, but {where} is no longer on {onto} "
+                         f"(now {there.removeprefix('refs/heads/') or 'a detached HEAD'}), so nothing was "
+                         "changed. Tell the owner; run `git land` again when it is back.")
+            p = subprocess.run(["git", "merge", "--ff-only", merged], cwd=where, env={**env, **keep},
+                               stderr=subprocess.PIPE, text=True)
+        if p.returncode == 0 and git("rev-parse", f"refs/heads/{onto}", cwd=where) == merged:
+            say(f"{branch} landed on {onto}.")
+            sys.exit(0)
+        if git("rev-parse", f"refs/heads/{onto}", cwd=where) == tip:
+            say(f"The checks passed, but {where} could not take the merge, so nothing was changed there:\n"
+                f"{p.stderr.strip()}\nIf the files are another session's work, leave them, and tell the "
+                "owner. Then run `git land` again.")
+            sys.exit(1)
+        say(f"{onto} moved while the checks ran; merging again on top of it.")
+    sys.exit(f"[lean-harness] land: {onto} kept moving while the checks ran; run `git land` again.")
 
 # ---------------------------------------------------------------- reference-transaction
 if os.path.basename(sys.argv[0]) == "reference-transaction":
@@ -277,8 +419,12 @@ if os.path.basename(sys.argv[0]) == "reference-transaction":
     tested = None
     for line in sys.stdin:
         old, new, ref = (line.split() + ["", "", ""])[:3]
-        if ref not in refs or ZERO.match(new) or ZERO.match(old):
+        if ref not in refs or ZERO.match(new):
             continue
+        if ZERO.match(old):  # a new branch, or a move that did not say from where (`git branch -f`)
+            old = git("rev-parse", "--verify", "-q", ref, cwd=top)
+            if not old:
+                continue
         if tested is None:
             tested = {t for t, r in records().items() if r["full"]}
         if git("rev-parse", "--verify", "-q", new + "^{tree}", cwd=top) in tested:
@@ -344,12 +490,10 @@ def dropped_tests(allowed):
                            text=True, errors="replace")
         return p.stdout if p.returncode == 0 else None
     before, after = {}, {}
-    for line in git("diff", "--cached", "--name-status", "-M", "HEAD", cwd=top).splitlines():
-        parts = line.split("\t")
-        old, new = parts[1], parts[-1]
-        if TEST_FILE.search(old) and parts[0][0] in "DMR":
+    for status, old, new in changes():
+        if TEST_FILE.search(old) and status in "DMR":
             before[old] = tests_in(show("HEAD", old) or "")
-        if TEST_FILE.search(new) and parts[0][0] in "AMR":
+        if TEST_FILE.search(new) and status in "AMRC":
             after[new] = tests_in(show("", new) or "")
     kept = {t.split("::")[-1] for found in after.values() if found for t, s in found.items() if not s}
     out = []
@@ -409,8 +553,51 @@ def block(why):
           file=sys.stderr)
     sys.exit(1)
 
+# Python runs this at startup, after the environment's .pth files. An editable install points at the
+# checkout it was made in (a path, or setuptools' MAPPING of packages), so a check in another checkout
+# would test that one's code. Point it at the same place in the checkout the check runs in.
+OWN_CODE = '''import os, sys
+from importlib.machinery import PathFinder
+from importlib.util import module_from_spec
+here, *others = os.environ.get("LEAN_HARNESS_CHECKOUTS", "").split(os.pathsep)
+def moved(path):
+    if not here or not isinstance(path, str):
+        return path
+    real = os.path.realpath(path) + os.sep
+    if real.startswith(os.path.realpath(sys.prefix) + os.sep) or "site-packages" in real:
+        return path
+    root = max((r for r in (here, *others) if real.startswith(r + os.sep)), key=len, default=here)
+    return path if root == here else os.path.normpath(here + real[len(root):])
+sys.path[:] = [moved(p) for p in sys.path if p != os.path.dirname(__file__)]
+for name, module in list(sys.modules.items()):
+    if name.startswith("__editable__"):
+        for table in (getattr(module, "MAPPING", {}), getattr(module, "NAMESPACES", {})):
+            for key, value in table.items():
+                table[key] = [moved(v) for v in value] if isinstance(value, list) else moved(value)
+spec = PathFinder.find_spec("sitecustomize", sys.path)  # the environment's own, which this one hides
+if spec and spec.loader:
+    spec.loader.exec_module(module_from_spec(spec))
+'''
+
+def own_code(cwd, line, e):
+    """The command, with `e` changed so that Python imports this project from `cwd`."""
+    here = os.path.realpath(cwd)
+    others = [r for r in (os.path.realpath(b.split("\n")[0].removeprefix("worktree ")) for b in git(
+        "worktree", "list", "--porcelain", cwd=top).split("\n\n") if b.startswith("worktree ")) if r != here]
+    if not others:
+        return line
+    site = os.path.join(common, "lean-harness-site")
+    os.makedirs(site, exist_ok=True)
+    with open(os.path.join(site, "sitecustomize.py"), "w") as f:
+        f.write(OWN_CODE)
+    e["LEAN_HARNESS_CHECKOUTS"] = os.pathsep.join([here, *others])
+    e["PYTHONPATH"] = os.pathsep.join(filter(None, [site, e.get("PYTHONPATH")]))
+    before = LEADING.match(line)[0]  # `PYTHONPATH=src pytest` would replace ours
+    return re.sub(r"(^|\s)PYTHONPATH=", lambda m: m[0] + shlex.quote(site + os.pathsep), before) + line[len(before):]
+
 def sh(cwd, line):
     e = dict(env, UV_PROJECT_ENVIRONMENT=os.path.join(cwd, ".venv"))
+    line = own_code(cwd, line, e)
     return subprocess.run(["sh", "-c", line], cwd=cwd, env=e, capture_output=True, text=True)
 
 def pytest(cwd, cmd, step, ids=None):
@@ -420,21 +607,24 @@ def pytest(cwd, cmd, step, ids=None):
     bare command (CI's paths and options dropped), so only those tests run."""
     t = shlex.split(cmd)
     if ids is not None:
-        base = shlex.join(t[:tool(cmd)[1] + 1])
+        base = join(t[:tool(cmd)[1] + 1])
     else:  # a run that stops early would hide failures after the first one (CI's `-x`); coverage
         # options need pytest-cov, which CI often installs outside the lockfile, and change no result
-        base = shlex.join(a for k, a in enumerate(t) if not STOP_EARLY.match(a) and not COVERAGE.match(a)
-                          and not (k and t[k - 1] in ("--maxfail", *COVERAGE_ARG)))
+        base = join([a for k, a in enumerate(t) if not STOP_EARLY.match(a) and not COVERAGE.match(a)
+                     and not (k and t[k - 1] in ("--maxfail", *COVERAGE_ARG))])
     args = ["-q", "-p", "no:cacheprovider", "-rfE", "--no-header"]
     if ids is not None:
         args += sorted(ids)
     elif configured.returncode == 0 or "-n" not in t:
         args += extra
     p = sh(cwd, base + " " + shlex.join(args))
-    failing = set(re.findall(r"^(?:FAILED|ERROR) (\S+?)(?: - |$)", p.stdout, re.M))
+    summary = re.split(r"^=+ short test summary info =+$", p.stdout, flags=re.M)[-1]
+    failing = set(FAILING.findall(summary))
     log(step=step, check=cmd, rc=p.returncode, failing=len(failing))
     return p.returncode, failing, (p.stdout + p.stderr)[-600:]
 
+# `FAILED tests/x.py::test_y[a - b] - why`: a test's parameters may hold spaces and dashes
+FAILING = re.compile(r"^(?:FAILED|ERROR) (\S(?:(?! - ).)*?(?:::[^\[\n]*?(?:\[.*?\])?)?)(?: - .*)?$", re.M)
 STOP_EARLY = re.compile(r"^(-x|--exitfirst|--maxfail(=.*)?|--sw|--stepwise|--lf|--last-failed)$")
 COVERAGE = re.compile(r"^--(no-)?cov(-[\w-]+)?(=.*)?$")
 COVERAGE_ARG = ("--cov-report", "--cov-config", "--cov-fail-under", "--cov-context")
@@ -490,11 +680,11 @@ if not all_checks:
     block("no checks to run: no lint, type or test command in .github/workflows and no uv.lock. "
           "Name them with `git config --add lean-harness.check \"<command>\"`.")
 branch = git("symbolic-ref", "--short", "-q", "HEAD", cwd=top)
-full = branch in protected()
+full = bool(LANDING) or branch in protected()
 # On a work branch: lint, format and type checks, plus the pytest files this commit adds or changes.
 changed = [] if full else sorted(
-    f for f in git("diff", "--cached", "--name-only", "--diff-filter=AM", "HEAD", cwd=top).splitlines()
-    if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f))  # AM: in the index, whatever the tree holds
+    f for f in paths("diff", "--cached", "--name-only", "--no-renames", "--diff-filter=AM", "-z", "HEAD")
+    if TEST_FILE.search(f))  # AM: in the index, whatever the tree holds; a renamed file counts as added
 selected = [c for c in all_checks if full or runs_on_every_branch(c) or (changed and is_pytest(c))]
 head_tree = git("rev-parse", "--verify", "-q", "HEAD^{tree}", cwd=top)
 base = records().get(head_tree, {}).get("failed", {})
@@ -506,7 +696,8 @@ def fill_submodules(dest):
     records, from a checkout that has it (this one, else the main worktree), without a download;
     else from its remote."""
     links = [line.split("\t", 1) for line in subprocess.run(
-        ["git", "ls-files", "-s"], cwd=dest, env=env, capture_output=True, text=True).stdout.splitlines()
+        ["git", "ls-files", "-s", "-z"], cwd=dest, env=env, capture_output=True, text=True,
+        errors="surrogateescape").stdout.split("\0")
         if line.startswith("160000 ")]
     if not links:
         return
@@ -530,6 +721,21 @@ def fill_submodules(dest):
             how = f"remote (rc {p.returncode})"
         log(step="submodule", path=path, source=how)
 
+def prepare(dest, name):
+    """What a fresh checkout lacks: the submodules' files, and what the setup command makes."""
+    fill_submodules(dest)
+    setup = setup_cmd()
+    if setup:
+        p = sh(dest, setup)
+        log(step="setup", rc=p.returncode)
+        if p.returncode:
+            block(f"`{setup}` failed in the checkout of {name}:\n{(p.stdout + p.stderr)[-600:]}")
+
+def no_tool(name, exe):
+    return (f"the checkout of {name} has no `{exe}` (git-ignored files are not checked out). Name a "
+            "command that makes it there with `git config lean-harness.setup \"<command>\"`; the "
+            "README shows one that links your venv.")
+
 class Checkout:
     """A temporary checkout of HEAD, or of the staged tree, made once and only when needed."""
     dir = None
@@ -547,13 +753,7 @@ class Checkout:
             if self.tree is not None and subprocess.run(["git", "read-tree", "-u", "--reset", self.tree],
                                             cwd=self.dir, env=env, capture_output=True).returncode:
                 block(f"could not check out {self.name}")
-            fill_submodules(self.dir)
-            setup = setup_cmd()
-            if setup:
-                p = sh(self.dir, setup)
-                log(step="setup", rc=p.returncode)
-                if p.returncode:
-                    block(f"`{setup}` failed in the checkout of {self.name}:\n{(p.stdout + p.stderr)[-600:]}")
+            prepare(self.dir, self.name)
         return self.dir
     def has_tool(self, cmd):
         exe = tool_path(cmd)
@@ -564,16 +764,25 @@ class Checkout:
         where = self.get()
         exe = tool_path(cmd)
         if not self.has_tool(cmd):
-            block(f"the checkout of {self.name} has no `{exe}` to compare against (git-ignored files are "
-                  "not checked out). Name a command that makes it there with "
-                  "`git config lean-harness.setup \"<command>\"`; the README shows one that links "
-                  "your venv.")
+            block(no_tool(self.name, exe))
         return where
     def close(self):
         if self.dir:
             subprocess.run(["git", "worktree", "remove", "--force", self.dir], cwd=top, env=env,
                            capture_output=True)
             shutil.rmtree(self.tmp, ignore_errors=True)
+
+def staged_tree():
+    """The tree git is about to commit (GIT_INDEX_FILE kept). Another session's `git add` holds the
+    index for a moment, so wait for it."""
+    for _ in range(50):
+        p = subprocess.run(["git", "write-tree"], cwd=top, capture_output=True, text=True)
+        if p.returncode == 0:
+            return p.stdout.strip()
+        if "index.lock" not in p.stderr:
+            break
+        time.sleep(0.2)
+    block(f"could not read the staged files:\n{p.stderr.strip()}")
 
 def root_for(cmd):
     """Where a check runs: the working tree when it holds exactly what is committed, else a
@@ -640,6 +849,11 @@ def under(path, roots):
         r == "." or path == r or path.startswith(r + "/") or fnmatch.fnmatch(path, r + "/*")
         for r in roots)
 
+def id_at_head(test, renamed):
+    """The name a test had at HEAD, when this commit renames its file."""
+    path, sep, rest = test.partition("::")
+    return renamed.get(path, path) + sep + rest
+
 def check_pytest(cmd, head):
     here = root_for(cmd)
     ids = None if full else [f for f in changed if under(f, test_roots(cmd))]
@@ -662,17 +876,22 @@ def check_pytest(cmd, head):
     if not again:
         notes.append(f"{len(first)} flaky failure(s) passed on re-run")
         return set()
+    renamed = {new: old for status, old, new in changes()
+               if status == "R" and TEST_FILE.search(old)} if head_tree else {}
     if cmd in base and isinstance(base[cmd], list) and full:
         before = set(base[cmd])
     else:
         where = head.run_here(cmd)
-        exists = sorted(i for i in again if os.path.exists(os.path.join(where, i.split("::")[0])))
+        exists = sorted(i for i in {id_at_head(a, renamed) for a in again} if os.path.exists(os.path.join(where, i.split("::")[0])))
         before = set()
         if exists:
             rc, before, tail = pytest(where, cmd, "head", set(exists))
+            if rc == 4:  # HEAD's file lacks one of them (a new test), so pytest ran none: run the files
+                rc, before, tail = pytest(where, cmd, "head files", {i.split("::")[0] for i in exists})
+                rc = 0 if rc == 5 else rc  # 5: those files hold no test at HEAD
             if rc not in (0, 1):
                 block(f"running the failing tests at HEAD did not finish (pytest exit {rc}):\n{tail}")
-    new = again - before
+    new = {i for i in again if id_at_head(i, renamed) not in before}
     if new:
         blocked.append(f"{len(new)} test(s) fail in this commit but not at HEAD (new tests "
                        "included):\n"
@@ -713,15 +932,15 @@ with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
     if git("rev-parse", "--is-shallow-repository", cwd=top) == "true":
         print("[pre-commit] warning: a shallow clone; tests that read older commits fail at HEAD too, "
               "so their regressions pass. Run `git fetch --unshallow`.", file=sys.stderr, flush=True)
-    index_tree = git("write-tree", cwd=top)  # GIT_INDEX_FILE kept: the index git is about to commit
-    outside = subprocess.run(["git", "diff", "--quiet"], cwd=top).returncode != 0 or bool(
-        git("ls-files", "--others", "--exclude-standard", cwd=top))
-    if outside and head_tree and not index_tree:
-        block("could not read the staged files (git write-tree failed)")
+    index_tree = staged_tree()
+    if LANDING:  # `git land` made this checkout for the merge, and nobody else works in it
+        prepare(top, "the merge")
+    outside = not LANDING and (subprocess.run(["git", "diff", "--quiet"], cwd=top).returncode != 0
+                               or bool(paths("ls-files", "--others", "--exclude-standard", "-z")))
     staged = Checkout("the staged files", index_tree) if outside and head_tree else None
     print(f"[pre-commit] running {len(selected)} check(s) from {source} on "
           + ("the staged files (the working tree holds changes this commit leaves out)"
-             if staged else "the working tree")
+             if staged else "the merged tree" if LANDING else "the working tree")
           + (" (the full test suite can take minutes)" if full else
              f" (branch {branch or '(detached)'}: "
              + (f"tests in {len(changed)} changed file(s) only" if changed else "no tests")
@@ -729,7 +948,7 @@ with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
           file=sys.stderr, flush=True)
     gone = [missing(c) for c in selected if missing(c)]
     if gone:
-        block(missing_why(gone[0]))
+        block(no_tool("the merge", gone[0]) if LANDING else missing_why(gone[0]))
     head = Checkout("HEAD")
     try:
         for cmd in selected:
@@ -745,10 +964,15 @@ with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
             staged.close()
     if blocked:
         block("\n".join(blocked))
+    now = staged_tree()
+    if now != index_tree:
+        more = paths("diff", "--name-only", "--no-renames", "-z", index_tree, now)
+        block("the staged files changed while the checks ran (another session ran `git add`?), so this "
+              f"commit would hold changes that were not tested: {', '.join(more[:10])}.\nCommit only "
+              "your own files by naming them: `git commit -m \"...\" -- <files>`.")
     log(decision="allow", why="; ".join(notes) or "checks passed", full=full)
-    tree = subprocess.run(["git", "write-tree"], cwd=top, capture_output=True, text=True).stdout.strip()
-    with open(TESTED, "a") as f:  # the index git is about to commit (GIT_INDEX_FILE kept)
-        f.write(json.dumps({"tree": tree, "full": full, "failed": results}) + "\n")
+    with open(TESTED, "a") as f:
+        f.write(json.dumps({"tree": index_tree, "full": full, "failed": results}) + "\n")
     print(f"[pre-commit] {len(selected)} check(s) passed"
           + (f"; {'; '.join(notes)}" if notes else "") + f" ({time.monotonic() - t0:.0f}s).",
           file=sys.stderr)

@@ -76,9 +76,10 @@ In the repository you want the agent to work on:
 uvx --from git+https://github.com/Ecro/lean-harness lean-harness init
 ```
 
-To pin a release, add its tag: `git+https://github.com/Ecro/lean-harness@v0.3.13`.
+To pin a release, add its tag: `git+https://github.com/Ecro/lean-harness@v0.3.14`.
 
-`init` prints the checks it found and where each one runs. Run it again after a fresh clone (hooks live
+`init` prints the checks it found and where each one runs, and the CI commands that look like checks but
+that the gate does not run, or not the way CI does (`npm test`, a step's `working-directory`). Run it again after a fresh clone (hooks live
 in `.git`) or to update the rules block in place. It refuses to replace a hook it did not install, and a
 repository where it finds nothing to check.
 
@@ -86,7 +87,8 @@ repository where it finds nothing to check.
 uvx --from git+https://github.com/Ecro/lean-harness lean-harness remove
 ```
 
-Requirements: git, Python 3.11+ for the hooks, and [uv](https://docs.astral.sh/uv/) for `uvx`.
+Requirements: git, Python 3.11+ for the hooks, and [uv](https://docs.astral.sh/uv/) for `uvx`. Linux,
+macOS or WSL: the hooks lock with `fcntl`, which native Windows Python does not have.
 
 ## What it installs
 
@@ -94,9 +96,12 @@ Requirements: git, Python 3.11+ for the hooks, and [uv](https://docs.astral.sh/u
 |---|---|---|
 | rules block | `CLAUDE.md`, `AGENTS.md`, between `<!-- lean-harness:begin -->` and `<!-- lean-harness:end -->` | the working rules below; your text outside the block is kept |
 | commit gate | `.git/hooks/pre-commit`, `.git/hooks/pre-merge-commit` | runs your CI's checks and blocks a commit that breaks one that passed at `HEAD` |
-| test keeper (on main, not yet in a release or measured) | `.git/hooks/commit-msg` | blocks a commit that removes a test `HEAD` had, or marks it to skip or to fail, unless the message names it on a `Removes-test: <file>::<test>` line |
+| test keeper | `.git/hooks/commit-msg` | blocks a commit that removes a test `HEAD` had, or marks it to skip or to fail, unless the message names it on a `Removes-test: <file>::<test>` line |
 | landing gate | `.git/hooks/reference-transaction` | the protected branch moves only to a tree that passed every check |
-| `git land [branch]` | git alias | merges a work branch (for example a `claude --worktree` session) into the protected branch with `--no-ff`, so the full checks run on the merged tree |
+| `git land [branch]` | git alias | merges a work branch (for example a `claude --worktree` session) into the protected branch with `--no-ff` in a temporary checkout, runs the full checks on the merged tree there, and only then moves the protected branch and the checkout that has it |
+
+The test keeper is in releases since 0.3.11. Its benefit is not shown: in the runs so far, Claude Opus
+never removed a test it should have kept, so it had nothing to block.
 
 A file that does not exist yet and that git ignores is not created: it would reach no worktree or clone,
 but your own tests might read it.
@@ -136,7 +141,10 @@ The block is 14 lines ([source](src/lean_harness/block.md)). In short:
    lint, format and type checks run, plus pytest on the changed test files that the test command would
    collect.
 3. **On what.** The files being committed. When the working tree holds more (another session's
-   uncommitted work), the checks run on a temporary checkout of the staged files.
+   uncommitted work), the checks run on a temporary checkout of the staged files. Files that another
+   session stages while the checks run were not tested, so the commit is blocked; `git commit -- <files>`
+   commits yours alone. `git land` merges and checks in a temporary checkout too, so the protected
+   branch's checkout does not change until the checks have passed.
 4. **Compared with what.** A commit is blocked when a check that passes at `HEAD` fails now. pytest is
    compared test by test: a failing test runs again (a pass drops it as flaky), then at `HEAD`. Other
    commands pass or fail as a whole. `HEAD`'s result comes from the record its own commit left, or from
@@ -153,12 +161,12 @@ Hooks that run at the same time take turns. Every run is logged to `.git/lean-ha
 | setting | default | use |
 |---|---|---|
 | `git config --add lean-harness.check "<command>"` | the CI commands | replace the list of checks; repeat for several |
-| `git config lean-harness.setup "<command>"` | `npm ci`, `pnpm install`, `yarn install` or `poetry install` from the lockfile | prepare the temporary checkout of `HEAD` |
+| `git config lean-harness.setup "<command>"` | `npm ci`, `pnpm install`, `yarn install` or `poetry install` from the lockfile | prepare the gate's temporary checkouts: of `HEAD`, of the staged files, and of the merge `git land` checks |
 | `git config lean-harness.pytest-args "-n 8"` | `-n 4` when `uv.lock` lists pytest-xdist and CI sets no `-n` | arguments for full pytest runs |
 | `git config lean-harness.branch <name>` | the branch checked out at `init` | the protected branch |
 
 A check that runs a tool a CI step makes first, such as `.venv/bin/pytest`, needs that tool in your
-checkout and in the temporary checkout of `HEAD`. `init` marks it with `!` when it is missing, and the
+checkout and in the temporary checkouts of `HEAD` and of a landing merge. `init` marks it with `!` when it is missing, and the
 gate blocks with that reason instead of reading a missing tool as a failure. When CI builds that venv
 with `uv venv` and `uv pip install` (no editable install of your code), link the main checkout's venv:
 
@@ -189,16 +197,24 @@ ask for that and never to skip the hooks. This has not been run with Codex yet.
   full run before opening the pull request is a rule, not a check.
 - **One command per kind.** A second test command in CI is not run. `cargo fmt` is read as the format
   check only with `--check`. Commands that are not a known tool
-  (`make test`, `npm test`) need `lean-harness.check`, and then run only on the protected branch and
-  when a branch lands.
+  (`make test`, `npm test`, `coverage run -m pytest`) need `lean-harness.check`, and then run only on the
+  protected branch and when a branch lands. A step's `working-directory` and `env` are not applied.
+  `init` lists all of these.
 - **The full suite runs per commit on the protected branch and per landing.** On harness-maker that is
   about 10 minutes; a work-branch commit there takes 2 to 45 seconds.
-- **The staged checkout is a snapshot.** A pip or poetry environment with an editable install can import
-  the working tree's code from it. A check whose tool is CI-made runs on the working tree instead.
+- **An editable install points at one checkout.** When a repository has more than one checkout, the gate
+  puts a small startup file on `PYTHONPATH` that points such an install (pip, poetry, setuptools) at the
+  checkout being tested. `python -I`, `-E` and `-S` skip it. setuptools' `editable_mode=strict` keeps its
+  links in a git-ignored folder, so a landing blocks until `lean-harness.setup` makes one. A check whose tool is CI-made runs on the
+  working tree instead of the staged files, except when a branch lands.
+- **A landing is checked in a fresh checkout**, so it has no git-ignored files and builds its own
+  environment (`uv run` from its cache, `npm ci`). A git-ignored file that the tests need has to be made
+  by `lean-harness.setup`.
 - **A shallow clone** gets a warning on every commit: tests that read older commits fail at `HEAD` too,
   so their regressions pass.
 - **`git commit --no-verify` skips the gate on a side branch.** The landing gate stops that commit at the
-  protected branch. Editing files under `.git` by hand is not stopped.
+  protected branch. Editing files under `.git` by hand, or deleting the protected branch and making it
+  again, is not stopped.
 - **Approval and test-first order are rules, not checks, and nothing reviews the diff.** There are no
   SPEC, REVIEW or irreversible-decision documents like harness-maker's.
 - **A `specs/` folder at the top of a flat-layout setuptools project breaks packaging.** The gate catches

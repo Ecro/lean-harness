@@ -7,6 +7,41 @@ Claude Sonnet 5.5 unless a section names another model.
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-22
+
+Eight gate defects found in a review of 0.3.13, each reproduced by a test first. Not measured with
+harness-eval: its recent runs give each session a worktree, so they do not share an index.
+
+### Fixed
+
+- **`git land` no longer touches the main checkout until the checks have passed.** It merged there, and
+  when the checks failed `git merge --abort` deleted what another session had staged meanwhile. It now
+  merges and checks in a temporary checkout and then fast-forwards. If the protected branch moved
+  meanwhile, it merges and checks again.
+- **Files staged while a commit's checks run no longer slip into it untested.** The commit is blocked and
+  the message names them.
+- **A failing test with a space in its name (`test_x[a b]`) is read.** With another test that already
+  failed at `HEAD`, its regression passed on the protected branch.
+- On a work branch, a test file that is renamed and edited runs, and so does one with a non-ASCII name;
+  the test keeper sees the latter too.
+- `git branch -f`, `git update-ref` and `git checkout -B` no longer move the protected branch to an
+  untested tip.
+- In a worktree or a temporary checkout, a check no longer imports the project from the checkout that an
+  editable install points at, so it tests the code of the commit.
+- Renaming a test file no longer turns a test that already failed into a new failure.
+- A new failing test in an old file is named, instead of "running the failing tests at HEAD did not
+  finish (pytest exit 4)".
+
+### Changed
+
+- CI commands read as checks now include `uvx ruff`, `uv tool run`, `uv run` with options that take a
+  value (`--group test`, `--with x`, `--python 3.12`), `PYTHONPATH=src pytest`, and each check in
+  `ruff check . && pytest`.
+- `init` lists the CI commands that look like checks and that the gate does not run, or runs without the
+  step's `working-directory` or `env`.
+- **If your landing checks need git-ignored files** (a CI-made `.venv`, local test data), set
+  `lean-harness.setup` to make them: a landing used to find them in the main checkout.
+
 ## [0.3.13] - 2026-12-16
 
 ### Added
