@@ -49,6 +49,7 @@ def init(repo: Path) -> list[str]:
         raise SystemExit(
             "lean-harness: found no lint, type or test command in .github/workflows and no uv.lock;"
             ' name them first with `git config --add lean-harness.check "<command>"`.'
+            + "".join(f"\n  CI runs: {u['cmd']}" for u in found["unread"])
         )
     for hook in _hook_paths(top):
         if hook.exists() and not _ours(hook):
@@ -105,6 +106,12 @@ def describe(top: Path) -> list[str]:
                 f"         ! {c['missing']} is not in this checkout yet: CI makes it in an "
                 "earlier step. Make it here too, or the gate blocks every commit that runs it."
             )
+    if found["unread"]:
+        out.append(
+            "CI commands the gate does not run as CI does (to run your own list instead, name every "
+            'check with `git config --add lean-harness.check "<command>"`):'
+        )
+        out += [f"  {u['cmd']}  ({u['why']})" for u in found["unread"]]
     if found["setup"]:
         out.append(f"  prepares a checkout of HEAD with: {found['setup']}")
     return out

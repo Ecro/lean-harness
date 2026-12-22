@@ -83,3 +83,32 @@ def test_configured_branch_replaces_the_defaults(repo: Path) -> None:
     assert commit(repo, "a").returncode == 0
     git(repo, "checkout", "-q", "-b", "trunk")
     assert commit(repo, "t").returncode != 0
+
+
+@pytest.mark.parametrize(
+    "move",
+    [
+        ["branch", "-f", "main", "work"],
+        ["update-ref", "refs/heads/main", "work"],
+        ["checkout", "-q", "-B", "main", "work"],
+    ],
+)
+def test_a_forced_move_to_an_untested_tip_is_refused(repo: Path, move: list[str]) -> None:
+    """git reports these moves without the old value, which was read as "a new branch"."""
+    git(repo, "checkout", "-q", "-b", "work")
+    assert commit(repo, "w").returncode == 0
+    p = git(repo, *move, check=False)
+    assert p.returncode != 0 and "BLOCKED" in p.stderr
+    assert git(repo, "log", "--format=%s", "main").stdout.split() == ["base"]
+
+
+def test_a_forced_move_back_and_a_new_protected_branch_are_allowed(repo: Path) -> None:
+    (repo / "a").write_text("a")
+    git(repo, "add", "a")
+    record(repo)
+    git(repo, "commit", "-q", "-m", "a")
+    git(repo, "checkout", "-q", "-b", "work")
+    assert git(repo, "branch", "-f", "main", "main~1", check=False).returncode == 0
+    git(repo, "config", "lean-harness.branch", "trunk")
+    commit(repo, "w")
+    assert git(repo, "branch", "trunk", check=False).returncode == 0
