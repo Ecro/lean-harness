@@ -1,7 +1,7 @@
 # Gate
 
 This spec starts on 2026-12-16 and holds only the behaviours changed since then. The rest of the gate
-is described in the README under "How the gate decides".
+is described in `docs/gate.md`.
 
 ## A spec line names a real test, in any language
 

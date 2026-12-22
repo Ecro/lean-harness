@@ -1,0 +1,41 @@
+name: Bug report
+description: The gate blocked or passed a commit it should not have, or init, remove or git land failed
+labels: [bug]
+body:
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: The command you ran and what it printed. English or Korean is fine.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce it
+      description: The smallest repository and steps that show it, if you have them. The CI commands in `.github/workflows` often matter.
+  - type: textarea
+    id: log
+    attributes:
+      label: The last lines of .git/lean-harness.log
+      description: It holds your check commands and may name your tests. Remove anything private.
+      render: json
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: The lean-harness release or commit, your operating system, and the git and Python versions.
+      placeholder: lean-harness v0.3.14, Ubuntu 24.04, git 2.43, Python 3.12
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Coding agent
+      placeholder: Claude Code 2.1.341
