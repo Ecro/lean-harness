@@ -7,6 +7,49 @@ Claude Sonnet 5.5 unless a section names another model.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+The gate now works on TypeScript and Rust projects, and on work that goes in through pull requests. Not
+measured with harness-eval: the rules change by one command name. Tried on copies of two real projects.
+
+### Added
+
+- **vitest, `node --test` and `cargo test` are compared test by test**, like pytest: a new failure blocks
+  and is named even when other tests already fail at `HEAD`. Before, one old failure made the whole suite
+  guard nothing.
+- **`git land --check`** runs every check on your branch merged with the newest protected branch, and moves
+  nothing. The rules name it as the one step before opening a pull request.
+- A commit on a work branch runs the vitest and `node --test` files it changes, and the hook names the
+  changed test files that no check ran.
+- The test keeper covers JavaScript, TypeScript and Rust: a commit may not have fewer tests that run than
+  `HEAD` had. `Removes-test: <file>` allows a whole file.
+
+### Changed
+
+- One test command per runner is read from CI, not one in all, so a project with vitest and `cargo test`
+  runs both. **Commits on the protected branch and landings may take longer.**
+- On a work branch, `cargo clippy`, `cargo check` and `cargo fmt --check` run only when the commit changes
+  Rust files.
+- Rust code that does not compile blocks the full checks, also when `HEAD` does not compile either.
+- A CI command that holds `${{ }}` anywhere is listed by `init` as not run. It used to fail at `HEAD` too,
+  and so guarded nothing.
+- A lint or type check that failed at `HEAD` as a whole is run there again each time it fails, instead of
+  being excused by the record. **A project whose lint always fails pays that run on each commit.**
+- A landing blocks when the merged branch has lost tests that the protected branch has, and does not
+  replace a git-ignored file in the main checkout.
+- `init` also lists build steps, which the gate does not run.
+
+### Fixed
+
+- `git land HEAD` said "already in main" and did not land.
+- A landing did not notice by itself that the checks had not run.
+- With a shared `CARGO_TARGET_DIR`, a broken commit passed on the second try, because cargo reused the build
+  of `HEAD`.
+- Merging the main branch into a work branch was blocked by a test that already failed on the main branch.
+- A check that failed once because a library or tool was missing stayed switched off after it was there.
+- Output that is not UTF-8 stopped the hook with an error.
+- A stopped or killed run left its temporary checkout behind.
+
 ## [0.3.14] - 2026-12-22
 
 Eight gate defects found in a review of 0.3.13, each reproduced by a test first. Not measured with

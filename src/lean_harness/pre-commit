@@ -4,13 +4,14 @@
   passes at HEAD fails in the commit. When the working tree holds anything the commit leaves out
   (another session's uncommitted work, say), the checks run on a temporary checkout of the staged
   files, so only what is committed is tested. The checks are the lint, format, type and test commands
-  the CI workflows run on push or pull_request (one per kind, as `hm check` picks them), read from
+  the CI workflows run on push or pull_request (one per kind, and one per test runner), read from
   the workflows HEAD has, so a commit cannot drop a check by editing them, or
   `git config --add lean-harness.check "<cmd>"` when set, or `uv run pytest` in a uv project.
   On the protected branch every check runs; on any other branch the lint, format and type checks
-  run, plus pytest on the test files the commit adds or changes; the whole suite runs when the
-  branch lands. pytest is compared test by test (failures
-  are re-run once to drop flaky ones); other commands pass or fail as a whole. HEAD's result comes
+  run (cargo's only when Rust files change), plus pytest, vitest and `node --test` on the test files
+  the commit adds or changes; the whole suite runs when the branch lands. These runners and
+  `cargo test` are compared test by test, by the results they print (failures are re-run once to
+  drop flaky ones); other commands pass or fail as a whole. HEAD's result comes
   from the record of HEAD's own commit, or else from running the check in a temporary checkout of
   HEAD (`lean-harness.setup`, or `npm ci` and the like from the lockfile, prepares it).
   Files staged while the checks run were not tested, so they block.
@@ -19,14 +20,19 @@
 - commit-msg: a commit may not remove a test that existed at HEAD, or mark it to skip or to fail,
   unless its message names that test on a `Removes-test: <file>::<test>` line (the owner agreed).
   A test that moves to another file under the same name is kept. Merges are not checked again.
+  In JavaScript, TypeScript and Rust the tests that run are counted, not named: their number over
+  all the files of the commit may not drop.
 - reference-transaction: the protected branch (`git config lean-harness.branch`, else main and
   master) only moves to a tree that passed the full checks, back to one of its ancestors, or to a
   commit that came from a remote. A fast-forward of an untested tip is refused.
 - `git land [branch]` merges a work branch into the protected branch with --no-ff in a temporary
   checkout, where the full checks run on the merged tree, and then fast-forwards the checkout that
   has the protected branch to that merge. Until then nothing changes there, so work that other
-  sessions edit or stage in it stays as it is."""
-import fcntl, fnmatch, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+  sessions edit or stage in it stays as it is. `git land --check [branch]` runs the same checks on
+  the branch merged with the newest protected branch (the remote's, when there is one) and moves
+  nothing: for a branch that goes in through a pull request."""
+import fcntl, fnmatch, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 def git(*a, cwd=None):
@@ -38,7 +44,12 @@ common = os.path.join(top, git("rev-parse", "--git-common-dir", cwd=top))
 TESTED = os.path.join(common, "lean-harness-tested")
 ZERO = re.compile(r"^0+$")
 LANDING = os.environ.pop("LEAN_HARNESS_LANDING", "")  # set by `git land`: the branch landed on
-env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "VIRTUAL_ENV"}
+env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHEAD_")) and k != "VIRTUAL_ENV"}
+# To reach a remote git needs the caller's GIT_ASKPASS, GIT_SSH_COMMAND, GIT_CONFIG_* and the like
+remote_env = {k: v for k, v in os.environ.items() if k not in (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR")}
+for stop in (signal.SIGTERM, signal.SIGHUP):  # a command timeout: still remove the temporary checkouts
+    signal.signal(stop, lambda number, _: sys.exit(128 + number))
 
 def paths(*a, cwd=top):
     """The file names a git command with `-z` prints. Without `-z` git quotes a name that is not
@@ -51,6 +62,30 @@ def changes():
     for status in fields:
         old = next(fields)
         yield status[0], old, next(fields) if status[0] in "RC" else old
+
+def drop_checkout(folder):
+    subprocess.run(["git", "worktree", "remove", "--force", os.path.join(folder, "tree")], cwd=top, env=env,
+                   capture_output=True)
+    shutil.rmtree(folder, ignore_errors=True)
+
+def temporary():
+    """A folder for a temporary checkout, locked while this process lives. Those of killed processes are
+    removed first: one can hold a whole build. (A process id would not do: a sandbox has its own.)"""
+    for line in git("worktree", "list", "--porcelain", cwd=top).splitlines():
+        m = re.fullmatch(r"worktree (.*/lean-harness-[^/]+)/tree", line)
+        if m and os.path.exists(os.path.join(m[1], "lock")):
+            with open(os.path.join(m[1], "lock")) as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                drop_checkout(m[1])
+    folder = tempfile.mkdtemp(prefix="lean-harness-")
+    LOCKS.append(open(os.path.join(folder, "lock"), "w"))
+    fcntl.flock(LOCKS[-1], fcntl.LOCK_EX)
+    return folder
+
+LOCKS = []  # open until this process ends
 
 def protected():
     named = git("config", "--get", "lean-harness.branch", cwd=top)
@@ -117,13 +152,17 @@ def tool(cmd):
         if re.fullmatch(r"python(3[.\d]*)?", t[i].rsplit("/", 1)[-1] if i < len(t) else "") \
                 and t[i + 1:i + 2] == ["-m"]:
             i, moved = i + 2, True
-    if i >= len(t) or any("${{" in a for a in t[:i]):  # CI fills it in before the shell sees it
+    if i >= len(t) or any("${{" in a for a in t):  # CI fills it in before the shell sees it
         return None, None
     if name_of(t[i]) == "pytest" and any(c in a for a in t[:i] for c in "$`"):
         return None, None  # `--python $V`: the gate rebuilds a pytest command, which would lose it
     head, verb = name_of(t[i]), (t[i + 1:i + 2] or [""])[0]
     if head == "ruff":
         return ("format" if verb == "format" else "lint"), i
+    if head == "node":
+        script = next((k for k in range(i + 1, len(t)) if not t[k].startswith("-")
+                       and not t[k - 1].startswith("-")), len(t))  # `node x.js --test`: the script's option
+        return ("test" if "--test" in t[i + 1:script] else None), i
     if head == "go":
         return {"test": "test", "vet": "lint"}.get(verb), i
     if head == "cargo":
@@ -210,7 +249,7 @@ def workflows(rev):
     return [f.read_text("utf-8", "replace") for f in sorted(wf.glob("*.y*ml"))] if wf.is_dir() else []
 
 CHECK_WORDS = {*KINDS, "test", "tests", "lint", "check", "typecheck", "format", "coverage", "tox",
-               "nox", "ty", "biome", "oxlint", "nextest", "clippy", "unittest"}
+               "nox", "ty", "biome", "oxlint", "nextest", "clippy", "unittest", "build"}
 
 def looks_like_a_check(cmd):
     """A guess for `init` to show the owner, so it only has to be useful: `npm test`, `make lint`."""
@@ -219,9 +258,15 @@ def looks_like_a_check(cmd):
         return False
     return any(p in CHECK_WORDS for w in words for p in re.split(r"[:./@_-]", w.lower()))
 
+def slot(cmd):
+    """One command runs per slot: a kind, or for tests a runner, so that a project's `cargo test`
+    does not leave out its vitest."""
+    kind, i = tool(cmd)
+    return name_of(shlex.split(cmd)[i]) if kind == "test" else kind
+
 def split_checks(line):
     """[(command, how it runs here)] for a CI line. `ruff check . && pytest` holds two checks. Those
-    of one kind stay together, since one command per kind runs; but each pytest is on its own,
+    of one slot stay together, since one command per slot runs; but each pytest is on its own,
     because the gate adds arguments to it."""
     parts = [p.strip() for p in line.split("&&")]
     if len(parts) == 1 or not all(tool(p)[0] for p in parts):
@@ -229,7 +274,7 @@ def split_checks(line):
     out = []
     for p in parts:
         same = None if is_pytest(p) else next(
-            (k for k, (cmd, _) in enumerate(out) if tool(cmd)[0] == tool(p)[0] and not is_pytest(cmd)), None)
+            (k for k, (cmd, _) in enumerate(out) if slot(cmd) == slot(p)), None)
         if same is None:
             out.append((p, local(p)))
         else:
@@ -237,7 +282,7 @@ def split_checks(line):
     return out
 
 def from_ci(rev):
-    """The command per kind that the CI workflows run, and [(command, why)] for those that look
+    """The command per slot that the CI workflows run, and [(command, why)] for those that look
     like checks and that the gate does not run, or not the way CI does."""
     chosen, unread = {}, []
     for text in workflows(rev):
@@ -252,8 +297,8 @@ def from_ci(rev):
                 if not kind:
                     if looks_like_a_check(cmd):
                         unread.append((cmd, "not run"))
-                elif chosen.setdefault(kind, runs) != runs:
-                    unread.append((cmd, f"not run: one {kind} command runs"))
+                elif chosen.setdefault(slot(cmd), runs) != runs:
+                    unread.append((cmd, f"not run: one {slot(cmd)} command runs"))
                 elif aside:
                     unread.append((cmd, f"run without the step's {', '.join(aside)}"))
     return chosen, list(dict.fromkeys(unread))
@@ -309,12 +354,79 @@ def is_pytest(cmd):
     kind, i = tool(cmd)
     return kind == "test" and name_of(shlex.split(cmd)[i]) == "pytest"
 
+TEST_FILE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$")
+JS_TEST_FILE = re.compile(r"(^|[/._-])(test|spec)\.[cm]?[jt]sx?$")
+NODE_TEST_FILE = re.compile(r"(^|/)test/.*\.[cm]?js$|(^|/)(test|test-[^/]*|[^/]*[._-]test)\.[cm]?js$")
+RUST_INPUT = re.compile(r"\.rs$|(^|/)(Cargo\.(toml|lock)|\.?(clippy|rustfmt)\.toml|rust-toolchain(\.toml)?)$"
+                        r"|(^|/)\.cargo/")
+
+def plain(cmd):
+    """One command: in `vitest run | tee log` or `a && b` there is no place to add an argument."""
+    return not any(re.search(r"^(\d*[<>]|[|&;])|;$", a) for a in shlex.split(cmd))
+
+def reader(cmd):
+    """The test runner whose results the gate reads test by test, else None: the command then
+    passes or fails as a whole."""
+    kind, i = tool(cmd)
+    if is_pytest(cmd):
+        return "pytest"
+    if kind != "test" or slot(cmd) not in ("vitest", "node", "cargo") or not plain(cmd) \
+            or shlex.split(cmd)[i + 1:i + 2] in (["bench"], ["list"], ["related"], ["typecheck"]) \
+            or slot(cmd) != "cargo" and re.search(r"[$`]", cmd):  # the command for some files is rebuilt
+        return None
+    return slot(cmd)
+
+def js_args(cmd):
+    """(options, test files or patterns) after the tool in a vitest or node command. A word after an
+    option is taken for its value, since not every option is known here. When it is a file after all,
+    more tests run than need to, and none is left out."""
+    t, i = shlex.split(cmd), tool(cmd)[1]
+    start = i + 2 if t[i + 1:i + 2] and t[i + 1] in ("run", "watch", "dev") else i + 1
+    files = [k for k in range(start, len(t)) if not t[k].startswith("-")
+             and (k == start or not t[k - 1].startswith("-") or t[k - 1] == "--test")]
+    return ([t[k] for k in range(start, len(t)) if k not in files], [os.path.normpath(t[k]) for k in files])
+
+GLOB = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]", "{": "(?:", ",": "|", "}": ")"}
+
+def matches(path, pattern):
+    """A glob as node reads it: `*` stays inside a folder, `**/` is any number of them, `{a,b}`."""
+    return re.fullmatch(re.sub(r"\*\*/|\*\*|[*?{,}]|[^*?{,}]+",
+                               lambda m: GLOB.get(m[0]) or re.escape(m[0]), pattern), path) is not None
+
+def own_files(cmd, files):
+    """The files among these that are tests of this command."""
+    runner = reader(cmd)
+    if runner == "pytest":
+        return [f for f in files if TEST_FILE.search(f)]
+    if runner not in ("vitest", "node"):
+        return []
+    named = js_args(cmd)[1]
+    if runner == "vitest":  # its own config leaves out what it does not collect
+        return [f for f in files if JS_TEST_FILE.search(f) and (not named or any(n in f or n == "." for n in named))]
+    return [f for f in files if (any(matches(f, n) or f.startswith(n + "/") and NODE_TEST_FILE.search(f)
+                                     for n in named) if named else NODE_TEST_FILE.search(f))]
+
+def on_a_work_branch(cmd, changed):
+    """Whether a commit that changes these files runs this check on a work branch."""
+    if runs_on_every_branch(cmd):
+        return (name_of(shlex.split(cmd)[tool(cmd)[1]]) != "cargo" or not plain(cmd)
+                or any(RUST_INPUT.search(f) for f in changed))
+    return bool(own_files(cmd, changed))
+
+def when(cmd):
+    """The same, in words for `init`."""
+    if on_a_work_branch(cmd, []):
+        return "every commit"
+    if runs_on_every_branch(cmd):
+        return "every commit that changes Rust files, and every one on the protected branch"
+    if reader(cmd) in ("pytest", "vitest", "node"):
+        return "changed test files on every commit, all on the protected branch and when a branch lands"
+    return "on the protected branch and when a branch lands"
+
 if sys.argv[1:2] == ["checks"]:  # what `lean-harness init` shows
     cmds, source = checks()
     print(json.dumps({"source": source, "setup": setup_cmd(), "checks": [
-        {"cmd": c, "kind": tool(c)[0] or "other", "runs": "every commit" if runs_on_every_branch(c)
-         else "changed test files on every commit, all on the protected branch and when a branch "
-         "lands" if is_pytest(c) else "on the protected branch and when a branch lands",
+        {"cmd": c, "kind": tool(c)[0] or "other", "runs": when(c),
          **({"missing": missing(c)} if missing(c) else {})}
         for c in cmds], "unread": [] if source == "git config lean-harness.check" else
         [{"cmd": c, "why": why} for c, why in from_ci(None)[1]]}))
@@ -324,7 +436,11 @@ if sys.argv[1:2] == ["checks"]:  # what `lean-harness init` shows
 if sys.argv[1:2] == ["land"]:
     for k in [k for k in os.environ if k.startswith("GIT_") and k != "GIT_CONFIG_PARAMETERS"]:
         del os.environ[k]  # the alias passes the caller's GIT_DIR, which would win over any cwd
-    branch = (sys.argv[2:3] or [git("symbolic-ref", "--short", "-q", "HEAD", cwd=top)])[0]
+    only_check = "--check" in sys.argv[2:]
+    here = git("symbolic-ref", "--short", "-q", "HEAD", cwd=top)
+    branch = ([a for a in sys.argv[2:] if a != "--check"] or [here])[0]
+    # Resolved here: in the temporary checkout HEAD is another commit
+    work = git("rev-parse", "-q", "--verify", f"{branch}^{{commit}}", cwd=top) if branch else ""
     targets = protected()
     where = None
     for block in git("worktree", "list", "--porcelain", cwd=top).split("\n\n"):
@@ -332,7 +448,82 @@ if sys.argv[1:2] == ["land"]:
         if fields.get("branch", "").removeprefix("refs/heads/") in targets:
             where, onto = fields["worktree"], fields["branch"].removeprefix("refs/heads/")
     if not branch or branch in targets:
-        sys.exit(f"[lean-harness] land: name the work branch to land (`git land <branch>`).")
+        sys.exit("[lean-harness] land: name the work branch to land (`git land <branch>`).")
+    if not work:
+        sys.exit(f"[lean-harness] land: there is no branch {branch} here.")
+    def say(text):
+        print(f"[lean-harness] {text}", file=sys.stderr, flush=True)
+    keep = {k: os.environ[k] for k in ("GIT_CONFIG_PARAMETERS",) if k in os.environ}  # `git -c`
+    hooks = os.path.dirname(os.path.abspath(sys.argv[0]))  # a relative core.hooksPath may be missing there
+    def check_only():
+        """The full checks on the branch merged with the newest protected branch; nothing moves."""
+        for name in targets:
+            remote = git("config", "--get", f"branch.{name}.remote", cwd=top) or "origin"
+            onto, reached = f"{remote}/{name}", True
+            if git("config", "--get-regexp", r"^remote\..*\.url$", cwd=top):
+                try:
+                    p = subprocess.run(  # the refspec: a clone of one branch would not store another
+                        ["git", "fetch", "-q", remote, f"+refs/heads/{name}:refs/remotes/{onto}"], cwd=top,
+                        env={**remote_env, "GIT_TERMINAL_PROMPT": "0"}, stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, errors="replace", timeout=300)
+                    reached, why = p.returncode == 0, p.stderr.strip()
+                except subprocess.TimeoutExpired:
+                    reached, why = False, "no answer in 5 minutes"
+                tip = git("rev-parse", "-q", "--verify", f"refs/remotes/{onto}", cwd=top)
+            else:
+                onto, tip = name, git("rev-parse", "-q", "--verify", f"refs/heads/{name}", cwd=top)
+            if tip:
+                break
+        if not reached:  # an old copy could pass where the newest does not
+            say(f"land: could not fetch {onto}, so nothing was checked: {why}")
+            return 1
+        if not tip:
+            say(f"land: there is no {' or '.join(targets)} here to merge with.")
+            return 1
+        if not git("merge-base", tip, work, cwd=top):
+            say(f"land: found no commit that {branch} and {onto} share, so they cannot be merged. In a "
+                "shallow clone, run `git fetch --unshallow` first.")
+            return 1
+        if branch == here and git("status", "--porcelain", cwd=top):
+            say("the working tree has uncommitted changes; they are not part of this check.")
+        say(f"checking {branch} merged with {onto} in a temporary checkout (this can take minutes)...")
+        rc, conflicts, merged = merge(tip, name, f"Merge branch '{branch}'")
+        if conflicts:
+            say(f"{branch} conflicts with {onto} in {', '.join(conflicts[:10])}: run `git merge {onto}` on "
+                "your branch, resolve them, commit, and run `git land --check` again.")
+        elif rc == 1:
+            say("The check did not pass. Fix it on your branch, commit, and run `git land --check` again.")
+        elif merged == tip:
+            say(f"{branch} is already in {onto}; nothing to check.")
+        else:
+            say(f"{branch} passes every check when merged with {onto}. Nothing was merged or moved.")
+        return rc
+    def merge(tip, onto, title):
+        """(exit code, conflicting files, merge commit) of merging the branch into `tip` in a temporary
+        checkout, where the pre-merge-commit hook runs the full checks."""
+        tmp = temporary()
+        tree = os.path.join(tmp, "tree")
+        try:
+            p = subprocess.run(["git", "worktree", "add", "-q", "--detach", tree, tip], cwd=top,
+                               env=env, capture_output=True, text=True)
+            if p.returncode:
+                sys.exit(f"[lean-harness] land: could not make a temporary checkout:\n{p.stderr}")
+            rc = subprocess.run(["git", "-c", f"core.hooksPath={hooks}", "merge", "--no-ff", "-m", title,
+                                 *(["--no-gpg-sign"] if only_check else []), work], cwd=tree,
+                                env={**env, **keep, "LEAN_HARNESS_LANDING": onto}).returncode
+            merged = git("rev-parse", "HEAD", cwd=tree)
+            tested = records().get(git("rev-parse", "HEAD^{tree}", cwd=tree), {"full": False})["full"]
+            if rc == 0 and merged != tip and not tested:
+                say(f"the checks did not run: is {hooks}/pre-merge-commit there and executable? "
+                    "`lean-harness init` installs it.")
+                rc = 1
+            if rc > 1:  # a conflict and a blocked commit are 1
+                say("The merge could not be committed; git says why above. No check has failed.")
+            return rc, paths("diff", "--name-only", "--diff-filter=U", "-z", cwd=tree), merged
+        finally:
+            drop_checkout(tmp)
+    if only_check:
+        sys.exit(check_only())
     if where is None:
         sys.exit(f"[lean-harness] land: {' or '.join(targets)} is not checked out in any worktree.")
     def merging():
@@ -347,41 +538,23 @@ if sys.argv[1:2] == ["land"]:
     if merging():
         sys.exit(f"[lean-harness] land: a merge that git land did not start is in progress in {where}; "
                  "ask the owner to finish or abort it.")
-    def say(text):
-        print(f"[lean-harness] {text}", file=sys.stderr, flush=True)
-    keep = {k: os.environ[k] for k in ("GIT_CONFIG_PARAMETERS",) if k in os.environ}  # `git -c`
-    hooks = os.path.dirname(os.path.abspath(sys.argv[0]))  # a relative core.hooksPath may be missing there
     title = f"Merge branch '{branch}'" + ("" if onto in ("main", "master") else f" into {onto}")
     for _ in range(3):
         tip = git("rev-parse", f"refs/heads/{onto}", cwd=where)
         ours = {*paths("diff", "--name-only", "--no-renames", "-z", "HEAD", cwd=where),
                 *paths("ls-files", "--others", "--exclude-standard", "-z", cwd=where)}
-        both = sorted(ours & {*paths("diff", "--name-only", "--no-renames", "-z", f"{tip}...{branch}")})
+        both = sorted(ours & {*paths("diff", "--name-only", "--no-renames", "-z", f"{tip}...{work}")})
         if both:
             sys.exit(f"[lean-harness] land: {where} has uncommitted changes to files that {branch} also "
                      f"changes, so it cannot land yet and nothing was changed: {', '.join(both[:10])}. "
                      "They may be another session's work: leave them, and tell the owner.")
         say(f"merging {branch} into {onto} in a temporary checkout; the full checks run on the merged "
             "tree (this can take minutes)...")
-        tmp = tempfile.mkdtemp(prefix="lean-harness-")
-        tree = os.path.join(tmp, "tree")
-        try:
-            p = subprocess.run(["git", "worktree", "add", "-q", "--detach", tree, tip], cwd=where,
-                               env=env, capture_output=True, text=True)
-            if p.returncode:
-                sys.exit(f"[lean-harness] land: could not make a temporary checkout:\n{p.stderr}")
-            rc = subprocess.run(["git", "-c", f"core.hooksPath={hooks}", "merge", "--no-ff", "-m", title,
-                                 branch], cwd=tree, env={**env, **keep, "LEAN_HARNESS_LANDING": onto}).returncode
-            conflicts = paths("diff", "--name-only", "--diff-filter=U", "-z", cwd=tree)
-            merged = git("rev-parse", "HEAD", cwd=tree)
-        finally:
-            subprocess.run(["git", "worktree", "remove", "--force", tree], cwd=where, env=env,
-                           capture_output=True)
-            shutil.rmtree(tmp, ignore_errors=True)
+        rc, conflicts, merged = merge(tip, onto, title)
         if conflicts:
             say(f"land did not finish, and {where} was not changed. The merge has conflicts: run "
                 f"`git merge {onto}` on your branch, resolve them there, commit, and run `git land` again.")
-        elif rc:
+        elif rc == 1:
             say(f"land did not finish, and {where} was not changed. If the checks blocked it, fix that "
                 "on your branch, commit, and run `git land` again. They ran in a fresh checkout: a "
                 "git-ignored file they need has to be made there by `git config lean-harness.setup "
@@ -398,7 +571,7 @@ if sys.argv[1:2] == ["land"]:
                 sys.exit(f"[lean-harness] land: the checks passed, but {where} is no longer on {onto} "
                          f"(now {there.removeprefix('refs/heads/') or 'a detached HEAD'}), so nothing was "
                          "changed. Tell the owner; run `git land` again when it is back.")
-            p = subprocess.run(["git", "merge", "--ff-only", merged], cwd=where, env={**env, **keep},
+            p = subprocess.run(["git", "merge", "--ff-only", "--no-overwrite-ignore", merged], cwd=where, env={**env, **keep},
                                stderr=subprocess.PIPE, text=True)
         if p.returncode == 0 and git("rev-parse", f"refs/heads/{onto}", cwd=where) == merged:
             say(f"{branch} landed on {onto}.")
@@ -442,7 +615,6 @@ if os.path.basename(sys.argv[0]) == "reference-transaction":
     sys.exit(0)
 
 # ---------------------------------------------------------------- commit-msg: tests kept
-TEST_FILE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$")
 SKIPPING = re.compile(r"(^|\.)(skip|skipif|xfail|importorskip)$")
 
 def tests_in(text):
@@ -480,6 +652,61 @@ def tests_in(text):
                 add(item, node.name + "::", module or skips(node.decorator_list))
     return out
 
+# Outside Python: which files hold tests, how a test starts, how one is switched off, how one is switched
+# off under a condition, and how a group is switched off, or all tests but one. Text, not a parser per
+# language (the owner's rule), so tests are counted and not named.
+JS_CALL = r"(?<![\w.$])(?:it|test|describe|suite|t|ctx|context)(?:\.\w+)*\."
+COUNTED = (
+    (re.compile(JS_TEST_FILE.pattern + r"|(^|/)__tests__/.*\.[cm]?[jt]sx?$"),
+     re.compile(r"(?<![\w.$])(?:it|test)(?:\.(?:each|for|concurrent|sequential|shuffle|skip|todo|only"
+                r"|fails|failing|skipIf|runIf))*\s*[(`<]|(?<![\w.$])x(?:it|test)\s*\("),
+     re.compile(JS_CALL + r"(?:skip|todo|only|fails|failing)\b|(?<![\w.$])x(?:it|test|describe)\s*\("
+                r"|\bskip:\s*(?:true\b|['\"`])|\btodo:\s*true\b"),
+     re.compile(JS_CALL + r"(?:skipIf|runIf)\b"),
+     re.compile(r"(?<![\w.$])(?:(?:describe|suite)(?:\.\w+)*\.(?:skip|todo)\b|xdescribe\s*\()|" + JS_CALL + r"only\b")),
+    (re.compile(r"\.rs$"), re.compile(r"#\[\s*(?:\w+::)*(?:test|rstest|test_case)\b"),
+     re.compile(r"#\[\s*ignore\b"), re.compile(r"#\[\s*cfg_attr\([^\]]*\bignore\b"),
+     re.compile(r"(?!)")),
+)
+COMMENT = re.compile(r"^\s*(?://[^\n]*|/\*.*?\*/)", re.M | re.S)  # a test that is commented out is gone
+
+def fewer_tests(show, allowed):
+    """The files that lost tests, when the commit as a whole has fewer tests that run than HEAD had.
+    A test that is renamed or moves to another file keeps the number."""
+    out = []
+    for files, starts, off, maybe, group in COUNTED:
+        def live(rev, path):
+            """The tests that can run, those that run under any condition, and minus the groups that are
+            switched off."""
+            text = COMMENT.sub("", show(rev, path) or "")
+            can = len(starts.findall(text)) - len(off.findall(text))
+            groups = sum(not new_group(m, rev, path) for m in group.finditer(text))
+            return can, can - len(maybe.findall(text)), -groups
+        def new_group(m, rev, path):
+            """A group that this commit adds switched off: its title is not in the file at HEAD."""
+            title = re.match(r"\s*\(\s*((['\"`]).*?\2)", m.string[m.end():])
+            return not rev and title and not m[0].endswith("only") and title[1] not in (
+                show("HEAD", before_name.get(path, path)) or "")
+        before_name = {new: old for _, old, new in changes()}
+        counts = [(old, new, live("HEAD", old) if status in "DMR" and files.search(old) else (0, 0, 0),
+                   live("", new)[:2] + (0,) if status == "A" and files.search(new) else  # its own groups
+                   live("", new) if status in "MRC" and files.search(new) else (0, 0, 0))
+                  for status, old, new in changes() if not {old, new} & allowed]  # `Removes-test: <file>`
+        for k in range(3):
+            lost, total = [], 0
+            for old, new, before, after in counts:
+                gone = before[k] - after[k]
+                named = sum(a.startswith((old + "::", new + "::")) for a in allowed)
+                total += gone - min(named, max(gone, 0))
+                if gone > 0:
+                    lost.append(f"  {old}: {before[k]} test(s) that run at HEAD, {after[k]} now (removed, "
+                                "marked skip, only or ignore, or several made one `.each`)" if k < 2 else
+                                f"  {old}: a group of tests is switched off, or all but one (`.skip`, `.only`)")
+            if total > 0:
+                out += lost
+                break
+    return out
+
 def dropped_tests(allowed):
     """Tests that existed at HEAD and that this commit deletes, or marks to skip or to fail.
     A test that moves to another file under the same name is kept; `allowed` names exceptions."""
@@ -490,13 +717,13 @@ def dropped_tests(allowed):
                            text=True, errors="replace")
         return p.stdout if p.returncode == 0 else None
     before, after = {}, {}
+    out = fewer_tests(show, allowed)
     for status, old, new in changes():
         if TEST_FILE.search(old) and status in "DMR":
             before[old] = tests_in(show("HEAD", old) or "")
         if TEST_FILE.search(new) and status in "AMRC":
             after[new] = tests_in(show("", new) or "")
     kept = {t.split("::")[-1] for found in after.values() if found for t, s in found.items() if not s}
-    out = []
     for path, found in sorted(before.items()):
         now = after.get(path, {})
         if found is None or now is None:
@@ -511,13 +738,15 @@ def dropped_tests(allowed):
                 out.append(f"  {ref} (removed)")
     return out
 
+def removals(message):
+    return {m.strip() for m in re.findall(r"^Removes-test:[ \t]*(\S.*)$", message, re.M)}
+
 if os.path.basename(sys.argv[0]) == "commit-msg":
     if subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=top,
                       capture_output=True).returncode == 0:
-        sys.exit(0)  # a merge: each of the branch's own commits was checked when it was made
+        sys.exit(0)  # each of the branch's commits was checked when it was made; a landing checks the sum
     message = open(sys.argv[1], encoding="utf-8", errors="replace").read() if sys.argv[1:] else ""
-    allowed = {m.strip() for m in re.findall(r"^Removes-test:\s*(\S+)\s*$", message, re.M)}
-    dropped = dropped_tests(allowed)
+    dropped = dropped_tests(removals(message))
     if dropped:
         with open(os.path.join(common, "lean-harness.log"), "a") as f:
             f.write(json.dumps({"pid": os.getpid(), "decision": "block", "why": "tests dropped",
@@ -526,7 +755,8 @@ if os.path.basename(sys.argv[0]) == "commit-msg":
               "skip or to fail:\n" + "\n".join(dropped[:40]) + "\nIf a test looks wrong, or the "
               "change you were asked for contradicts it, that is the owner's call: tell them, and "
               "change the test only after they agree. Then name each test you remove or skip on a "
-              "line `Removes-test: <file>::<test>` in the commit message. Do not bypass with "
+              "line `Removes-test: <file>::<test>` in the commit message (outside Python, "
+              "`Removes-test: <file>` covers a whole file). Do not bypass with "
               "--no-verify.", file=sys.stderr)
         sys.exit(1)
     sys.exit(0)
@@ -597,8 +827,13 @@ def own_code(cwd, line, e):
 
 def sh(cwd, line):
     e = dict(env, UV_PROJECT_ENVIRONMENT=os.path.join(cwd, ".venv"))
+    # cargo takes a crate that another checkout built later in the same target folder for its own, and
+    # tests that code. So each checkout builds in its own.
+    e.pop("CARGO_TARGET_DIR", None)
+    if LANDING or cwd != top:  # beside the checkout, where no linter finds it
+        e["CARGO_TARGET_DIR"] = os.path.join(os.path.dirname(cwd), "target")
     line = own_code(cwd, line, e)
-    return subprocess.run(["sh", "-c", line], cwd=cwd, env=e, capture_output=True, text=True)
+    return subprocess.run(["sh", "-c", line], cwd=cwd, env=e, capture_output=True, text=True, errors="replace")
 
 def pytest(cwd, cmd, step, ids=None):
     """pytest exit 0 = all passed, 1 = ran to the end with failures. Anything else (2 interrupted,
@@ -628,6 +863,98 @@ FAILING = re.compile(r"^(?:FAILED|ERROR) (\S(?:(?! - ).)*?(?:::[^\[\n]*?(?:\[.*?
 STOP_EARLY = re.compile(r"^(-x|--exitfirst|--maxfail(=.*)?|--sw|--stepwise|--lf|--last-failed)$")
 COVERAGE = re.compile(r"^--(no-)?cov(-[\w-]+)?(=.*)?$")
 COVERAGE_ARG = ("--cov-report", "--cov-config", "--cov-fail-under", "--cov-context")
+
+# ---------------------------------------------------------------- vitest, node --test, cargo test
+WHOLE = "(the command fails, and names no failing test)"
+UNFINISHED = "(did not finish)"  # a cargo target that crashed, or that has no test list of its own
+# What the gate sets itself, and what would leave tests out: those after the first failure, or a shard
+OWN_OPTS = re.compile(r"\s--(?:bail|(?:test-)?shard|reporter|outputFile(?:\.\w+)?|test-reporter(?:-destination)?)(?:=|\s+)\S+")
+
+def run_tests(cwd, cmd, step, files=None):
+    """(ids of the failing tests, end of the output); ids is None when the run did not finish or its
+    results cannot be read. `files`: only these test files, with the command's own options."""
+    runner, line = reader(cmd), OWN_OPTS.sub("", cmd)
+    if files is not None:
+        t, i = shlex.split(line), tool(line)[1]
+        options = [a for a in js_args(line)[0] if not a.startswith("--coverage")]
+        if runner == "node":  # it reads a file name as a pattern: `[id].test.js`
+            files = [re.sub(r"[\[*?{]", r"[\g<0>]", f) for f in files]
+        line = join(t[:i + 1] + ["run"] * (runner == "vitest") + options) + " " + shlex.join(files)
+    with tempfile.TemporaryDirectory(prefix="lean-harness-") as tmp:
+        report = os.path.join(tmp, "report")
+        if runner == "vitest":  # CI=true: a missing snapshot or a `.only` fails, as in CI
+            line = f"CI=true {line} --reporter=default --reporter=junit --outputFile.junit={report}" + (
+                " --passWithNoTests --coverage.enabled=false" if files is not None else "")
+        elif runner == "node":
+            line = "CI=true " + re.sub(
+                r"\s--test(?=\s|$)", f" --test --test-reporter=spec --test-reporter-destination=stdout "
+                f"--test-reporter=tap --test-reporter-destination={report}", line, count=1)
+        else:
+            stop = "" if "--no-fail-fast" in line else " --no-fail-fast"
+            line = "CARGO_TERM_COLOR=never " + re.sub(r"cargo\s+test\b", rf"\g<0>{stop}", line, count=1) + " 2>&1"
+        p = sh(cwd, line)
+        text = open(report, encoding="utf-8", errors="replace").read() if os.path.exists(report) else ""
+    out = p.stdout + p.stderr
+    for here in (os.path.realpath(cwd), cwd):  # in a name it would differ per checkout
+        text, out = text.replace(here + "/", "").replace(here, "."), out.replace(here + "/", "").replace(here, ".")
+    found = {"vitest": read_junit, "node": read_tap, "cargo": lambda _: read_cargo(out)}[runner](text)
+    if p.returncode > 128 or p.returncode < 0:  # killed: what it printed is not all
+        found = None
+    if runner == "vitest" and files is not None:  # its config decides what it collects
+        if found is None and p.returncode == 0 and "No test files found" in out:
+            found = []
+        idle = [f for f in files if f not in text]
+        if idle and found is not None and step == "changed":
+            notes.append(f"{len(idle)} changed test file(s) are not among vitest's, so nothing ran them: "
+                         f"{', '.join(idle[:5])}")
+    if found is not None and p.returncode and (not found or "Unhandled Error" in out and runner == "vitest"):
+        found = [*found, WHOLE] if runner != "cargo" else None  # cargo: it did not compile
+    log(step=step, check=cmd, rc=p.returncode, failing=None if found is None else len(found))
+    if p.returncode == 0 and found is not None:
+        return set(), out[-1500:]
+    # Tests that share a name are told apart by how many of them fail: `name`, `name (2)`
+    return found and {f"{n} ({found[:k].count(n) + 1})" if n in found[:k] else n
+                      for k, n in enumerate(found)}, out[-1500:]
+
+def read_junit(text):
+    """The failing tests in vitest's JUnit file, `<file>::<suite > test>`."""
+    try:
+        cases = ET.fromstring(text).iter("testcase")
+    except ET.ParseError:
+        return None
+    return [f"{c.get('classname')}::{c.get('name')}" for c in cases
+            if c.find("failure") is not None or c.find("error") is not None]
+
+def read_tap(text):
+    """The failing tests in node's TAP output. Its JUnit output leaves out a test that fails itself
+    after its subtests passed."""
+    if not re.search(r"^1\.\.\d+$", text, re.M):  # the plan, which node writes last
+        return None
+    names, found = [], []
+    for line in text.splitlines():
+        m = re.match(r"( *)(?:# Subtest: (.*)|not ok \d+ - (.*))$", line)
+        if m and m[2] is not None:
+            names[len(m[1]) // 4:] = [m[2]]
+        elif m and not re.search(r" # (TODO|SKIP)\b", m[3]):
+            found.append(["", " > ".join([*names[:len(m[1]) // 4], m[3]])])
+        elif found and (at := re.match(r" *location: '(.*?)(:\d+)*'$", line)) and not found[-1][0]:
+            found[-1][0] = at[1]
+        elif found and re.match(r" *failureType: 'subtestsFailed'$", line):
+            found.pop()  # the subtest is named itself
+    return [f"{file}::{name}" for file, name in found]
+
+def read_cargo(out):
+    """The failing tests in what `cargo test` prints, `<target>::<test>`, the target as cargo names it
+    after the output of each one that failed (`-p demo --test seed`)."""
+    pieces = re.split(r"error: (?:doc)?test failed, to rerun pass `(.*)`", out)
+    found = []
+    for text, target in zip(pieces[::2], pieces[1::2]):
+        names = [n.strip() for block in re.findall(
+            r"^failures:\n((?:    .+\n)+)\ntest result: FAILED", text, re.M) for n in block.splitlines()]
+        if len(names) != sum(map(int, re.findall(r"^test result: FAILED\. \d+ passed; (\d+) failed", text, re.M))):
+            return None
+        found += [f"{target}::{re.sub(r' [(]line [0-9]+[)]', '', n)}" for n in names or [UNFINISHED]]
+    return found
 
 SPEC_REF = re.compile(r"[\w./-]+\.\w+(?:::[\w\[\]-]+)+")
 
@@ -681,14 +1008,19 @@ if not all_checks:
           "Name them with `git config --add lean-harness.check \"<command>\"`.")
 branch = git("symbolic-ref", "--short", "-q", "HEAD", cwd=top)
 full = bool(LANDING) or branch in protected()
-# On a work branch: lint, format and type checks, plus the pytest files this commit adds or changes.
-changed = [] if full else sorted(
-    f for f in paths("diff", "--cached", "--name-only", "--no-renames", "--diff-filter=AM", "-z", "HEAD")
-    if TEST_FILE.search(f))  # AM: in the index, whatever the tree holds; a renamed file counts as added
-selected = [c for c in all_checks if full or runs_on_every_branch(c) or (changed and is_pytest(c))]
+# On a work branch: lint, format and type checks, plus the test files this commit adds or changes.
+touched = [] if full else sorted(paths("diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD"))
+changed = [] if full else sorted(  # AM: in the index, whatever the tree holds; a renamed file counts as added
+    paths("diff", "--cached", "--name-only", "--no-renames", "--diff-filter=AM", "-z", "HEAD"))
+selected = [c for c in all_checks if full or on_a_work_branch(
+    c, touched if runs_on_every_branch(c) else changed)]
+running = {f for c in selected for f in own_files(c, changed)}  # the changed test files
 head_tree = git("rev-parse", "--verify", "-q", "HEAD^{tree}", cwd=top)
 base = records().get(head_tree, {}).get("failed", {})
 results, blocked, notes = {}, [], []
+later = [f for f in changed if (TEST_FILE.search(f) or JS_TEST_FILE.search(f)) and f not in running]
+if later:
+    notes.append(f"{len(later)} changed test file(s) wait for the full run: {', '.join(later[:5])}")
 
 def fill_submodules(dest):
     """`git worktree add` leaves submodules empty, so a check that reads one (test data kept in a
@@ -737,17 +1069,17 @@ def no_tool(name, exe):
             "README shows one that links your venv.")
 
 class Checkout:
-    """A temporary checkout of HEAD, or of the staged tree, made once and only when needed."""
+    """A temporary checkout of a commit, or of the staged tree, made once and only when needed."""
     dir = None
-    def __init__(self, name, tree=None):
-        self.name, self.tree = name, tree  # tree: the staged tree to put on top of HEAD
+    def __init__(self, name, tree=None, rev="HEAD"):
+        self.name, self.tree, self.rev = name, tree, rev  # tree: the staged tree to put on top
     def get(self):
         if self.dir is None:
             if not head_tree:
                 block(f"HEAD has no commit to check out {self.name} from")
-            self.tmp = tempfile.mkdtemp(prefix="lean-harness-")
+            self.tmp = temporary()
             self.dir = os.path.join(self.tmp, "tree")
-            if subprocess.run(["git", "worktree", "add", "-q", "--detach", self.dir, "HEAD"], cwd=top,
+            if subprocess.run(["git", "worktree", "add", "-q", "--detach", self.dir, self.rev], cwd=top,
                               env=env, capture_output=True).returncode != 0:
                 block(f"could not check out {self.name}")
             if self.tree is not None and subprocess.run(["git", "read-tree", "-u", "--reset", self.tree],
@@ -768,9 +1100,27 @@ class Checkout:
         return where
     def close(self):
         if self.dir:
-            subprocess.run(["git", "worktree", "remove", "--force", self.dir], cwd=top, env=env,
-                           capture_output=True)
-            shutil.rmtree(self.tmp, ignore_errors=True)
+            drop_checkout(self.tmp)
+
+def merged():
+    """The commits being merged. git names them in GITHEAD_<sha> while `git merge` runs, and in
+    MERGE_HEAD once it has stopped (for a conflict, say)."""
+    named = [k.removeprefix("GITHEAD_") for k in os.environ if k.startswith("GITHEAD_")]
+    path = os.path.join(top, git("rev-parse", "--git-path", "MERGE_HEAD", cwd=top))
+    return named or (open(path).read().split() if os.path.exists(path) else [])
+
+def merged_from_main():
+    """Those of them that the protected branch, or a remote's copy of it, holds."""
+    where = [r for b in protected() for r in (f"refs/heads/{b}", f"refs/remotes/*/{b}")]
+    return [rev for rev in merged() if git("for-each-ref", "--count=1", "--contains", rev, *where, cwd=top)]
+
+if LANDING:  # a conflict resolved by hand can lose tests that main has, and no commit's own check sees it
+    dropped = dropped_tests(removals(git("log", "--format=%B", *merged(), "^HEAD", cwd=top)))
+    if dropped:
+        block(f"merged, the branch would remove tests that {LANDING} has, or mark them to skip or to fail:\n"
+              + "\n".join(dropped[:40]) + "\nIf a merge on the branch lost them, bring them back. If the owner "
+              "agreed to remove them, name each on a line `Removes-test: <file>::<test>` in the message of a "
+              "commit on the branch (`git commit --allow-empty` will do).")
 
 def staged_tree():
     """The tree git is about to commit (GIT_INDEX_FILE kept). Another session's `git add` holds the
@@ -849,72 +1199,129 @@ def under(path, roots):
         r == "." or path == r or path.startswith(r + "/") or fnmatch.fnmatch(path, r + "/*")
         for r in roots)
 
-def id_at_head(test, renamed):
-    """The name a test had at HEAD, when this commit renames its file."""
-    path, sep, rest = test.partition("::")
-    return renamed.get(path, path) + sep + rest
+def names_at_head():
+    """A function from the name of a test, or of its file, to the one it had before this commit renamed
+    the file."""
+    moved = {new: old for status, old, new in changes() if status == "R"} if head_tree else {}
+    files = {new: old for new, old in moved.items() if TEST_FILE.search(old) or JS_TEST_FILE.search(old)}
+    stem = lambda path: os.path.basename(path)[:-len(".rs")]
+    crates = [(rf"--test {re.escape(stem(new))}$", f"--test {stem(old)}") for new, old in moved.items()
+              if new.endswith(".rs") and old.endswith(".rs")]
+    def at_head(test):
+        path, sep, rest = test.partition("::")
+        path = files.get(path, path)
+        for new, old in crates if " " in path or path.startswith("--") else []:
+            path = re.sub(new, old, path)
+        return path + sep + rest
+    return at_head
 
-def check_pytest(cmd, head):
-    here = root_for(cmd)
-    ids = None if full else [f for f in changed if under(f, test_roots(cmd))]
-    if ids == []:
+def run_pytest(cwd, cmd, step, ids):
+    """pytest(), in the terms of run_tests()."""
+    rc, failing, tail = pytest(cwd, cmd, step, ids)
+    if rc == 4 and step == "head":  # HEAD's file lacks one of them (a new test), so pytest ran none
+        rc, failing, tail = pytest(cwd, cmd, "head files", {i.split("::")[0] for i in ids})
+        rc = 0 if rc == 5 else rc  # 5: those files hold no test at HEAD
+    if rc not in (0, 1):
+        return None, f"(pytest exit {rc})\n{tail}"
+    if rc and not failing:
+        block(f"`{cmd}` reported failures but none could be read:\n{tail}")
+    return failing, tail
+
+def still_failing(first, second):
+    """What a second run confirms. A test that passes now was flaky. A failure that is new in the second
+    run counts when one of the first is missing beside it: the file or target now fails another way."""
+    whole = (WHOLE, "vitest unhandled errors")  # these belong to no file
+    lost = {i.split("::")[0] for i in first - second}
+    return {i for i in second if i in first or i.split("::")[0] in lost or i.startswith(whole)
+            or any(path.startswith(whole) for path in lost)}
+
+def check_tests(cmd, sides):
+    """Compares the failing tests with those of `sides`: HEAD, and the other parent of a merge."""
+    here, runner = root_for(cmd), reader(cmd)
+    pick = None if full else [f for f in own_files(cmd, changed) if runner != "pytest" or under(f, test_roots(cmd))]
+    if pick == []:
         notes.append(f"`{cmd}`: no changed test file is among its tests")
         return set()
-    rc, first, tail = pytest(here, cmd, "full" if full else "changed", ids)
-    if rc not in (0, 1):
-        print("[pre-commit] the suite did not finish; retrying once...", file=sys.stderr, flush=True)
-        rc, first, tail = pytest(here, cmd, "retry", ids)
-    if rc not in (0, 1):
-        block(f"`{cmd}` did not run to the end (pytest exit {rc}), so nothing was checked:\n{tail}")
-    if rc == 0:
-        return set()
+    def run(cwd, step, only):
+        read = run_pytest if runner == "pytest" else run_tests
+        failing, tail = read(cwd, cmd, step, only)
+        if failing is None and step in ("full", "changed"):
+            print("[pre-commit] the suite did not finish; retrying once...", file=sys.stderr, flush=True)
+            failing, tail = read(cwd, cmd, "retry", only)
+        if failing is not None:
+            return failing, tail
+        block(f"`{cmd}` did not run to the end{' at HEAD' if step == 'head' else ''}, or its results "
+              f"could not be read, so nothing was checked:\n{tail}")
+    def narrow(ids):
+        """What to run to see these tests again: themselves, their files, or all that ran."""
+        if runner == "pytest":
+            return sorted(ids)
+        files = sorted({i.split("::")[0] for i in ids})
+        return files if runner == "vitest" and all(os.path.exists(os.path.join(here, f)) for f in files) else pick
+    first, tail = run(here, "full" if full else "changed", pick)
     if not first:
-        block(f"`{cmd}` reported failures but none could be read:\n{tail}")
-    rc, again, tail = pytest(here, cmd, "rerun", first)  # drop flaky ones
-    if rc not in (0, 1):
-        block(f"re-running the failing tests did not finish (pytest exit {rc}):\n{tail}")
+        return set()
+    again, tail = run(here, "rerun", narrow(first))
+    again = still_failing(first, again)
     if not again:
         notes.append(f"{len(first)} flaky failure(s) passed on re-run")
         return set()
-    renamed = {new: old for status, old, new in changes()
-               if status == "R" and TEST_FILE.search(old)} if head_tree else {}
-    if cmd in base and isinstance(base[cmd], list) and full:
-        before = set(base[cmd])
-    else:
-        where = head.run_here(cmd)
-        exists = sorted(i for i in {id_at_head(a, renamed) for a in again} if os.path.exists(os.path.join(where, i.split("::")[0])))
-        before = set()
-        if exists:
-            rc, before, tail = pytest(where, cmd, "head", set(exists))
-            if rc == 4:  # HEAD's file lacks one of them (a new test), so pytest ran none: run the files
-                rc, before, tail = pytest(where, cmd, "head files", {i.split("::")[0] for i in exists})
-                rc = 0 if rc == 5 else rc  # 5: those files hold no test at HEAD
-            if rc not in (0, 1):
-                block(f"running the failing tests at HEAD did not finish (pytest exit {rc}):\n{tail}")
-    new = {i for i in again if id_at_head(i, renamed) not in before}
+    at_head, new = names_at_head(), again
+    for side in sides:
+        name = at_head if side is head else str  # its name on that side
+        if side is head and full and isinstance(base.get(cmd), list):
+            failing = set(base[cmd])
+        else:
+            where, only = side.run_here(cmd), narrow(new)
+            if only is not None:
+                only = [i for i in sorted(set(map(name, only))) if os.path.exists(os.path.join(where, i.split("::")[0]))]
+            failing = run(where, "head", only)[0] if only != [] else set()
+            if only is None and side is head:
+                if failing:  # it is recorded, so without the flaky ones
+                    failing &= run(where, "head", only)[0]
+                record_head(cmd, sorted(failing))
+        new = {i for i in new if name(i) not in failing}
+        if not new:
+            break
+    names = sorted(new or again)
     if new:
         blocked.append(f"{len(new)} test(s) fail in this commit but not at HEAD (new tests "
-                       "included):\n"
-                       + "\n".join(f"  {i}" for i in sorted(new)[:40]))
-    elif again:
-        names = sorted(again)
+                       "included):\n" + "\n".join(f"  {i}" for i in names[:40])
+                       + (f"\n{tail}" if any(WHOLE in i or UNFINISHED in i for i in new) else ""))
+    else:
         more = f" and {len(names) - 10} more" if len(names) > 10 else ""
-        notes.append(f"{len(names)} test(s) also fail at HEAD: {', '.join(names[:10])}{more}")
+        notes.append(f"{len(names)} test(s) also fail at HEAD{' or on main' if len(sides) > 1 else ''}: {', '.join(names[:10])}{more}")
     return again
 
-def check_command(cmd, head):
+def record_head(cmd, result):
+    """HEAD's result, so the next commit need not check it out."""
+    with open(TESTED, "a") as f:
+        f.write(json.dumps({"tree": head_tree, "full": False, "failed": {cmd: result}}) + "\n")
+
+# A failure of the checkout and not of its code
+NO_BUILD = re.compile(r"failed to run custom build command|No space left on device|failed to (?:download|fetch)\b"
+                      r"|[Cc]annot find (?:module|package)|[Cc]ould not resolve host")
+
+def check_command(cmd, sides):
     p = sh(root_for(cmd), cmd)
     log(step="check", check=cmd, rc=p.returncode)
     if p.returncode == 0:
         return False
-    if cmd in base and isinstance(base[cmd], bool):
-        before = base[cmd]
-    else:
-        q = sh(head.run_here(cmd), cmd)
-        log(step="head", check=cmd, rc=q.returncode)
-        before = q.returncode != 0
-        with open(TESTED, "a") as f:  # HEAD's result, so the next commit need not check it out
-            f.write(json.dumps({"tree": head_tree, "full": False, "failed": {cmd: before}}) + "\n")
+    before = False
+    for side in sides:
+        if side is head and base.get(cmd) is False:
+            continue
+        if not before:  # a recorded failure is not enough: a tool or library missing then may be here now
+            q = sh(side.run_here(cmd), cmd)
+            log(step="head", check=cmd, rc=q.returncode)
+            before = q.returncode != 0
+            odd = NO_BUILD.search(q.stdout + q.stderr) if before else None
+            if odd and odd[0] not in p.stdout + p.stderr:
+                block(f"`{cmd}` fails now, and could not run in the checkout of {side.name} to compare "
+                      f"({odd[0]}). If it needs git-ignored files, `git config lean-harness.setup "
+                      f"\"<command>\"` makes them there. It fails now with:\n{(p.stdout + p.stderr)[-1500:]}")
+            if side is head:
+                record_head(cmd, before)
     if before:
         notes.append(f"`{cmd}` also fails at HEAD, so it guards nothing until it passes again")
     else:
@@ -943,23 +1350,27 @@ with open(os.path.join(common, "lean-harness.lock"), "w") as lock:
              if staged else "the merged tree" if LANDING else "the working tree")
           + (" (the full test suite can take minutes)" if full else
              f" (branch {branch or '(detached)'}: "
-             + (f"tests in {len(changed)} changed file(s) only" if changed else "no tests")
+             + (f"tests in {len(running)} changed file(s) only" if running else "no tests")
              + "; the full suite runs when it lands)") + "...",
           file=sys.stderr, flush=True)
     gone = [missing(c) for c in selected if missing(c)]
     if gone:
         block(no_tool("the merge", gone[0]) if LANDING else missing_why(gone[0]))
     head = Checkout("HEAD")
+    sides = [head]
+    if not full:  # merging main into a work branch: what already fails on main is not this commit's
+        sides += [Checkout("main", rev=rev) for rev in merged_from_main()]
     try:
         for cmd in selected:
-            if is_pytest(cmd):
-                failing = sorted(check_pytest(cmd, head))
+            if reader(cmd):
+                failing = sorted(check_tests(cmd, sides))
                 if full:  # a partial run is no baseline for the whole suite
                     results[cmd] = failing
             else:
-                results[cmd] = check_command(cmd, head)
+                results[cmd] = check_command(cmd, sides)
     finally:
-        head.close()
+        for side in sides:
+            side.close()
         if staged:
             staged.close()
     if blocked:

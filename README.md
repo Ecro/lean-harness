@@ -67,7 +67,7 @@ uvx --from git+https://github.com/Ecro/lean-harness lean-harness remove
 | commit gate | `.git/hooks/pre-commit`, `.git/hooks/pre-merge-commit` | blocks a commit that breaks a check that passed at `HEAD` |
 | test keeper | `.git/hooks/commit-msg` | blocks a commit that removes or skips a test, unless its message names the test on a `Removes-test: <file>::<test>` line |
 | landing gate | `.git/hooks/reference-transaction` | the protected branch moves only to a tree that passed every check |
-| `git land [branch]` | git alias | merges a work branch into the protected branch, once the merged result has passed every check |
+| `git land [branch]` | git alias | merges a work branch into the protected branch, once the merged result has passed every check; `git land --check` runs the checks only, before a pull request |
 
 A file that does not exist yet and that git ignores is not created. [How the gate decides](docs/gate.md)
 has the details.
@@ -91,7 +91,7 @@ The block is 14 lines ([source](src/lean_harness/block.md)). In short:
    agent's cost by about 40 % and no measured item got worse.
 6. **Shared checkouts.** Do not stash, reset or revert other sessions' work; commit only your own files.
 7. **The hooks run the suite.** Run only the tests you touch; never skip the hooks. In a pull-request
-   flow, run every CI check once before opening it.
+   flow, run `git land --check` once before opening it.
 8. **A 10-line summary**: what behaves differently; the choices sorted as "You decided", "You left to
    me" and "I decided without asking"; what you may still believe that is no longer true; what is
    risky or not verified. Then "Merge now?", and merge only on yes.
@@ -147,12 +147,12 @@ not been run with Codex yet.
 
 ## Limits
 
-- **Only pytest is compared test by test.** Any other check passes or fails as a whole, so one that
-  already fails at `HEAD` guards nothing until it passes again.
-- **A commit on a work branch runs only the pytest files it changes.** Everything runs when the branch
-  lands. A pull request never lands through the gate, so the full run before opening one is a rule, not
-  a check.
-- **One command per kind of check is read from CI.** `make test` and `npm test` are not recognised;
+- **Tests are compared one by one with pytest, vitest, `node --test` and `cargo test`.** Any other check
+  passes or fails as a whole, so one that already fails at `HEAD` guards nothing until it passes again.
+- **A commit on a work branch runs only the test files it changes, and no Rust tests.** Everything runs
+  when the branch lands. A pull request never lands through the gate, so `git land --check` before opening
+  one is a rule, not a check.
+- **One command per kind of check, and one per test runner, is read from CI.** `make test` and `npm test` are not recognised;
   `init` lists what it skipped, and `lean-harness.check` adds it.
 - **Approval is a rule, not a check, and nothing reviews the diff.**
 - **`git commit --no-verify` skips the gate on a side branch.** The landing gate still stops that commit

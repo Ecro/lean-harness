@@ -68,7 +68,7 @@ uvx --from git+https://github.com/Ecro/lean-harness lean-harness remove
 | 커밋 게이트 | `.git/hooks/pre-commit`, `.git/hooks/pre-merge-commit` | `HEAD`에서 통과하던 검사를 깨뜨리는 커밋을 막습니다 |
 | 테스트 지킴이 | `.git/hooks/commit-msg` | 테스트를 지우거나 건너뛰게 하는 커밋을 막습니다. 커밋 메시지의 `Removes-test: <file>::<test>` 줄에 그 테스트를 적으면 통과합니다 |
 | 랜딩 게이트 | `.git/hooks/reference-transaction` | 보호 브랜치는 모든 검사를 통과한 트리로만 이동합니다 |
-| `git land [branch]` | git alias | 작업 브랜치를 보호 브랜치에 합칩니다. 합친 결과가 모든 검사를 통과해야 합니다 |
+| `git land [branch]` | git alias | 작업 브랜치를 보호 브랜치에 합칩니다. 합친 결과가 모든 검사를 통과해야 합니다. `git land --check`는 PR을 열기 전에 검사만 돌립니다 |
 
 아직 없는 파일을 git이 무시하고 있으면 그 파일은 만들지 않습니다. 자세한 내용은
 [게이트의 판단 방식](docs/gate.md)(영어)에 있습니다.
@@ -90,7 +90,7 @@ uvx --from git+https://github.com/Ecro/lean-harness lean-harness remove
    약 40 % 줄었고, 나빠진 측정 항목은 없었습니다.
 6. **함께 쓰는 체크아웃.** 다른 세션의 작업을 stash, reset, revert 하지 않고 자기 파일만 커밋합니다.
 7. **전체 테스트는 훅이 돌립니다.** 에이전트는 건드린 테스트만 돌리고 훅을 건너뛰지 않습니다. PR로 일할 때는
-   PR을 열기 전에 CI의 모든 검사를 한 번 돌립니다.
+   PR을 열기 전에 `git land --check`를 한 번 돌립니다.
 8. **10줄 요약**으로 끝냅니다. 무엇이 다르게 동작하는지, "You decided"(주인이 정한 것), "You left to
    me"(맡긴 것), "I decided without asking"(묻지 않고 정한 것)으로 나눈 선택, 이제는 사실이 아닌데 아직 그렇게
    알고 있을 만한 것, 위험하거나 확인하지 못한 것을 적습니다. 그다음 "Merge now?"라고 묻고, 그러라고 할 때만
@@ -147,11 +147,12 @@ Codex의 기본 샌드박스인 `workspace-write`는 `.git`을 읽기 전용으�
 
 ## 한계
 
-- **테스트 하나하나를 비교하는 것은 pytest뿐입니다.** 다른 검사는 통째로 통과하거나 실패합니다. 그래서
-  `HEAD`에서 이미 실패하는 검사는 다시 통과할 때까지 아무것도 막지 못합니다.
-- **작업 브랜치의 커밋은 그 커밋이 바꾼 pytest 파일만 돌립니다.** 브랜치를 합칠 때 전부 돌립니다. PR은 게이트를
-  거쳐 합쳐지지 않으므로, PR을 열기 전에 전체를 돌리는 것은 검사가 아니라 규칙입니다.
-- **CI에서는 검사 종류마다 명령 하나만 읽습니다.** `make test`와 `npm test`는 인식하지 못합니다. `init`이 건너뛴
+- **테스트 하나하나를 비교하는 것은 pytest, vitest, `node --test`, `cargo test`입니다.** 다른 검사는 통째로
+  통과하거나 실패합니다. 그래서 `HEAD`에서 이미 실패하는 검사는 다시 통과할 때까지 아무것도 막지 못합니다.
+- **작업 브랜치의 커밋은 그 커밋이 바꾼 테스트 파일만 돌리고, Rust 테스트는 돌리지 않습니다.** 브랜치를 합칠 때
+  전부 돌립니다. PR은 게이트를 거쳐 합쳐지지 않으므로, PR을 열기 전에 `git land --check`를 돌리는 것은 검사가
+  아니라 규칙입니다.
+- **CI에서는 검사 종류마다, 테스트는 도구마다 명령 하나만 읽습니다.** `make test`와 `npm test`는 인식하지 못합니다. `init`이 건너뛴
   명령을 보여 주며, `lean-harness.check`로 추가할 수 있습니다.
 - **승인은 규칙이지 검사가 아니고, 변경 내용을 리뷰하는 것도 없습니다.**
 - **`git commit --no-verify`는 작업 브랜치에서 게이트를 건너뜁니다.** 그래도 랜딩 게이트가 그 커밋을 보호
