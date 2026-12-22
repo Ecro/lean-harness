@@ -45,6 +45,14 @@ session lose its work or let a regression into the protected branch.
 - The landing checkout is prepared like the one of `HEAD` (submodules, then `lean-harness.setup`). A
   check whose git-ignored tool is missing there blocks, with the setting that makes it:
   `tests/test_shared_checkout.py::test_land_prepares_its_checkout_with_the_setup_command`
+- A check that fails now and could not even be built in the checkout of `HEAD` blocks. That is no failure of
+  `HEAD`'s code: `tests/test_checks.py::test_a_checkout_of_head_that_cannot_build_excuses_nothing`
+- A recorded pass of `HEAD` is used again; a recorded failure is not, and `HEAD` is checked again. Reason: one
+  commit made while a system library was missing had switched the check off for the whole branch, and the
+  cost falls only on a check that fails anyway:
+  `tests/test_checks.py::test_a_failure_recorded_in_a_broken_environment_excuses_nothing_later`
+- A landing does not replace a git-ignored file in the main checkout:
+  `tests/test_other_runners.py::test_a_landing_does_not_overwrite_an_ignored_file`
 - A landing moves the protected branch only: when another branch is checked out there by then, it stops:
   `tests/test_shared_checkout.py::test_land_does_not_move_another_branch_checked_out_meanwhile`
 - A check tests the code of the checkout it runs in, also when the environment has the project installed
@@ -129,6 +137,8 @@ guard nothing. There is still no parser per language: the gate reads the results
   `tests/test_other_runners.py::test_checkouts_that_share_a_cargo_target_folder_test_their_own_code`
 - Output that is not UTF-8 does not stop the gate:
   `tests/test_other_runners.py::test_output_that_is_not_utf8_does_not_stop_the_gate`
+- A run that was killed has no result, whatever it had printed:
+  `tests/test_other_runners.py::test_a_killed_cargo_run_is_no_result`
 - Results that cannot be read block, also when `HEAD` has none either, and so does code that does not compile:
   `tests/test_other_runners.py::test_a_run_without_a_readable_result_blocks_also_when_head_has_none`,
   `tests/test_other_runners.py::test_code_that_does_not_compile_blocks`
@@ -147,6 +157,8 @@ guard nothing. There is still no parser per language: the gate reads the results
   `tests/test_other_runners.py::test_a_changed_node_test_is_found_as_node_finds_it`. A word after an option is
   taken for its value and not for a file filter, because a wrong filter would leave a changed file out without
   a word: `tests/test_other_runners.py::test_the_value_of_an_option_does_not_leave_out_a_changed_file`
+- A changed test file that vitest's own config leaves out (a browser test, say) is named and does not block:
+  `tests/test_other_runners.py::test_a_changed_file_that_vitest_does_not_collect_is_named_and_does_not_block`
 - Merging the protected branch (or a remote's copy of it) into a work branch passes what already fails there,
   for tests and for whole commands. What only the merge breaks blocks, and so does what any other merged
   branch brings:
@@ -169,6 +181,9 @@ parser per language.
   `tests/test_tests_kept.py::test_a_removed_conditional_test_outside_python_blocks`
 - Switching off a group (`describe.skip`) or all tests but one (`.only`) blocks, however many tests the commit
   adds: `tests/test_tests_kept.py::test_switching_off_a_group_is_not_made_up_for_by_new_tests`
+- A landing compares the merged tests with the protected branch's, because a conflict resolved by hand can
+  lose some and no commit's own check sees it. `Removes-test:` lines of the branch's commits count:
+  `tests/test_other_runners.py::test_a_landing_blocks_when_a_merge_on_the_branch_lost_tests_of_main`
 - Renamed and moved tests, and new tests that are skipped, pass:
   `tests/test_tests_kept.py::test_renamed_moved_and_new_skipped_tests_outside_python_pass`
 - Each `Removes-test: <file>::<test>` line allows one test, and `Removes-test: <file>` a whole file:

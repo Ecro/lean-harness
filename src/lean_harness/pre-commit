@@ -571,7 +571,7 @@ if sys.argv[1:2] == ["land"]:
                 sys.exit(f"[lean-harness] land: the checks passed, but {where} is no longer on {onto} "
                          f"(now {there.removeprefix('refs/heads/') or 'a detached HEAD'}), so nothing was "
                          "changed. Tell the owner; run `git land` again when it is back.")
-            p = subprocess.run(["git", "merge", "--ff-only", merged], cwd=where, env={**env, **keep},
+            p = subprocess.run(["git", "merge", "--ff-only", "--no-overwrite-ignore", merged], cwd=where, env={**env, **keep},
                                stderr=subprocess.PIPE, text=True)
         if p.returncode == 0 and git("rev-parse", f"refs/heads/{onto}", cwd=where) == merged:
             say(f"{branch} landed on {onto}.")
@@ -652,9 +652,9 @@ def tests_in(text):
                 add(item, node.name + "::", module or skips(node.decorator_list))
     return out
 
-# Outside Python: which files hold tests, how a test starts, how one is switched off, and how one is
-# switched off under a condition, and how a group is switched off, or all tests but one. Text, not a parser per language (the owner's rule), so tests are
-# counted and not named.
+# Outside Python: which files hold tests, how a test starts, how one is switched off, how one is switched
+# off under a condition, and how a group is switched off, or all tests but one. Text, not a parser per
+# language (the owner's rule), so tests are counted and not named.
 JS_CALL = r"(?<![\w.$])(?:it|test|describe|suite|t|ctx|context)(?:\.\w+)*\."
 COUNTED = (
     (re.compile(JS_TEST_FILE.pattern + r"|(^|/)__tests__/.*\.[cm]?[jt]sx?$"),
@@ -680,7 +680,14 @@ def fewer_tests(show, allowed):
             switched off."""
             text = COMMENT.sub("", show(rev, path) or "")
             can = len(starts.findall(text)) - len(off.findall(text))
-            return can, can - len(maybe.findall(text)), -len(group.findall(text))
+            groups = sum(not new_group(m, rev, path) for m in group.finditer(text))
+            return can, can - len(maybe.findall(text)), -groups
+        def new_group(m, rev, path):
+            """A group that this commit adds switched off: its title is not in the file at HEAD."""
+            title = re.match(r"\s*\(\s*((['\"`]).*?\2)", m.string[m.end():])
+            return not rev and title and not m[0].endswith("only") and title[1] not in (
+                show("HEAD", before_name.get(path, path)) or "")
+        before_name = {new: old for _, old, new in changes()}
         counts = [(old, new, live("HEAD", old) if status in "DMR" and files.search(old) else (0, 0, 0),
                    live("", new)[:2] + (0,) if status == "A" and files.search(new) else  # its own groups
                    live("", new) if status in "MRC" and files.search(new) else (0, 0, 0))
@@ -692,8 +699,8 @@ def fewer_tests(show, allowed):
                 named = sum(a.startswith((old + "::", new + "::")) for a in allowed)
                 total += gone - min(named, max(gone, 0))
                 if gone > 0:
-                    lost.append(f"  {old}: {before[k]} test(s) that run at HEAD, {after[k]} now (removed, or "
-                                "marked skip, only or ignore)" if k < 2 else
+                    lost.append(f"  {old}: {before[k]} test(s) that run at HEAD, {after[k]} now (removed, "
+                                "marked skip, only or ignore, or several made one `.each`)" if k < 2 else
                                 f"  {old}: a group of tests is switched off, or all but one (`.skip`, `.only`)")
             if total > 0:
                 out += lost
@@ -731,13 +738,15 @@ def dropped_tests(allowed):
                 out.append(f"  {ref} (removed)")
     return out
 
+def removals(message):
+    return {m.strip() for m in re.findall(r"^Removes-test:[ \t]*(\S.*)$", message, re.M)}
+
 if os.path.basename(sys.argv[0]) == "commit-msg":
     if subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=top,
                       capture_output=True).returncode == 0:
-        sys.exit(0)  # a merge: each of the branch's own commits was checked when it was made
+        sys.exit(0)  # each of the branch's commits was checked when it was made; a landing checks the sum
     message = open(sys.argv[1], encoding="utf-8", errors="replace").read() if sys.argv[1:] else ""
-    allowed = {m.strip() for m in re.findall(r"^Removes-test:[ \t]*(\S.*)$", message, re.M)}
-    dropped = dropped_tests(allowed)
+    dropped = dropped_tests(removals(message))
     if dropped:
         with open(os.path.join(common, "lean-harness.log"), "a") as f:
             f.write(json.dumps({"pid": os.getpid(), "decision": "block", "why": "tests dropped",
@@ -889,6 +898,15 @@ def run_tests(cwd, cmd, step, files=None):
     for here in (os.path.realpath(cwd), cwd):  # in a name it would differ per checkout
         text, out = text.replace(here + "/", "").replace(here, "."), out.replace(here + "/", "").replace(here, ".")
     found = {"vitest": read_junit, "node": read_tap, "cargo": lambda _: read_cargo(out)}[runner](text)
+    if p.returncode > 128 or p.returncode < 0:  # killed: what it printed is not all
+        found = None
+    if runner == "vitest" and files is not None:  # its config decides what it collects
+        if found is None and p.returncode == 0 and "No test files found" in out:
+            found = []
+        idle = [f for f in files if f not in text]
+        if idle and found is not None and step == "changed":
+            notes.append(f"{len(idle)} changed test file(s) are not among vitest's, so nothing ran them: "
+                         f"{', '.join(idle[:5])}")
     if found is not None and p.returncode and (not found or "Unhandled Error" in out and runner == "vitest"):
         found = [*found, WHOLE] if runner != "cargo" else None  # cargo: it did not compile
     log(step=step, check=cmd, rc=p.returncode, failing=None if found is None else len(found))
@@ -1084,15 +1102,25 @@ class Checkout:
         if self.dir:
             drop_checkout(self.tmp)
 
-def merged_from_main():
-    """The commits being merged that the protected branch, or a remote's copy of it, holds. git names
-    what it merges in GITHEAD_<sha> while `git merge` runs, and in MERGE_HEAD once it has stopped (for a
-    conflict, say)."""
+def merged():
+    """The commits being merged. git names them in GITHEAD_<sha> while `git merge` runs, and in
+    MERGE_HEAD once it has stopped (for a conflict, say)."""
     named = [k.removeprefix("GITHEAD_") for k in os.environ if k.startswith("GITHEAD_")]
     path = os.path.join(top, git("rev-parse", "--git-path", "MERGE_HEAD", cwd=top))
-    named = named or (open(path).read().split() if os.path.exists(path) else [])
+    return named or (open(path).read().split() if os.path.exists(path) else [])
+
+def merged_from_main():
+    """Those of them that the protected branch, or a remote's copy of it, holds."""
     where = [r for b in protected() for r in (f"refs/heads/{b}", f"refs/remotes/*/{b}")]
-    return [rev for rev in named if git("for-each-ref", "--count=1", "--contains", rev, *where, cwd=top)]
+    return [rev for rev in merged() if git("for-each-ref", "--count=1", "--contains", rev, *where, cwd=top)]
+
+if LANDING:  # a conflict resolved by hand can lose tests that main has, and no commit's own check sees it
+    dropped = dropped_tests(removals(git("log", "--format=%B", *merged(), "^HEAD", cwd=top)))
+    if dropped:
+        block(f"merged, the branch would remove tests that {LANDING} has, or mark them to skip or to fail:\n"
+              + "\n".join(dropped[:40]) + "\nIf a merge on the branch lost them, bring them back. If the owner "
+              "agreed to remove them, name each on a line `Removes-test: <file>::<test>` in the message of a "
+              "commit on the branch (`git commit --allow-empty` will do).")
 
 def staged_tree():
     """The tree git is about to commit (GIT_INDEX_FILE kept). Another session's `git add` holds the
@@ -1270,6 +1298,10 @@ def record_head(cmd, result):
     with open(TESTED, "a") as f:
         f.write(json.dumps({"tree": head_tree, "full": False, "failed": {cmd: result}}) + "\n")
 
+# A failure of the checkout and not of its code
+NO_BUILD = re.compile(r"failed to run custom build command|No space left on device|failed to (?:download|fetch)\b"
+                      r"|[Cc]annot find (?:module|package)|[Cc]ould not resolve host")
+
 def check_command(cmd, sides):
     p = sh(root_for(cmd), cmd)
     log(step="check", check=cmd, rc=p.returncode)
@@ -1277,12 +1309,17 @@ def check_command(cmd, sides):
         return False
     before = False
     for side in sides:
-        if side is head and isinstance(base.get(cmd), bool):
-            before = before or base[cmd]
-        elif not before:
+        if side is head and base.get(cmd) is False:
+            continue
+        if not before:  # a recorded failure is not enough: a tool or library missing then may be here now
             q = sh(side.run_here(cmd), cmd)
             log(step="head", check=cmd, rc=q.returncode)
             before = q.returncode != 0
+            odd = NO_BUILD.search(q.stdout + q.stderr) if before else None
+            if odd and odd[0] not in p.stdout + p.stderr:
+                block(f"`{cmd}` fails now, and could not run in the checkout of {side.name} to compare "
+                      f"({odd[0]}). If it needs git-ignored files, `git config lean-harness.setup "
+                      f"\"<command>\"` makes them there. It fails now with:\n{(p.stdout + p.stderr)[-1500:]}")
             if side is head:
                 record_head(cmd, before)
     if before:

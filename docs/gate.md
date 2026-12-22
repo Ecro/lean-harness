@@ -21,7 +21,8 @@ settings are in the [README](../README.md#configuration).
    `node --test` and `cargo test` are compared test by test: a failing test runs again (a pass drops it as
    flaky), then at `HEAD`. Other commands pass or fail as a whole. When you merge the protected branch into a
    work branch, what already fails there does not block. `HEAD`'s result comes from the record its own commit
-   left, or from running the check in a temporary checkout of `HEAD`.
+   left, or from running the check in a temporary checkout of `HEAD`. A command that failed at `HEAD` as a
+   whole runs there again each time it fails, in case only a missing library had failed it.
 5. **Fail closed.** A run that does not finish, or whose results cannot be read, blocks: pytest exit codes
    other than 0 and 1, vitest or node without a report, Rust code that does not compile. CI's options that
    stop at the first failure (`-x`, `--maxfail`, `--bail`) and pytest's coverage options are dropped from full
@@ -34,7 +35,8 @@ Hooks that run at the same time take turns. Every run is logged to `.git/lean-ha
 ## Before a pull request
 
 `git land --check [branch]` fetches the protected branch, merges your branch with it in a temporary checkout
-and runs every check there, as a landing does. It moves nothing, and stops when it cannot fetch. What fails on
+and runs every check there, as a landing does. It also blocks when the merged branch has lost tests that the
+protected branch has, for example in a conflict resolved by hand. It moves nothing, and stops when it cannot fetch. What fails on
 the protected branch as well is listed and does not block. The CI steps that `init` lists as not run (a build,
 a script) are not part of it.
 
@@ -73,7 +75,16 @@ venv in the checkout instead.
   it passes again. The hook says so on every commit. So does a test command with a pipe, a redirect, `&&`, or
   (vitest and node) a `$`.
 - **Outside Python the test keeper counts.** Removing one test and adding another passes, and it does not see
-  a test that skips itself while it runs. A `.skip(` in a string counts as a skip.
+  a test that skips itself while it runs. A `.skip(` in a string counts as a skip. Turning several tests into
+  one `.each` counts as a loss and needs `Removes-test:` lines.
+- **Tests that stop being collected are not noticed.** A Rust `mod tests;` line that is removed while its file
+  stays, or a file added to vitest's `exclude`, passes.
+- **`HEAD` is checked in a fresh checkout.** A test that needs a git-ignored file fails there, so a commit
+  that breaks it passes on the protected branch as "also fails at HEAD". `lean-harness.setup` can make the
+  file. A test recorded as failing at `HEAD` while a tool was missing stays excused until `HEAD` moves.
+- **A recorded pass of `HEAD` outlives a tool update.** When a new version of a linter finds errors in old
+  code, commits block, as they would in CI. Deleting `.git/lean-harness-tested` makes the gate check `HEAD`
+  again.
 - **A work-branch commit runs only changed test files, and no Rust tests.** A change to source alone runs no
   test, and neither does a TypeScript test under a plain `node --test`, or a test that pytest starts some
   other way (`node --test x.test.mjs` from `tests/test_x.py`). The hook names the changed test files that no
@@ -91,11 +102,11 @@ venv in the checkout instead.
   when a branch lands. A step's `working-directory` and `env` are not applied. `init` lists all of these.
 - **The full suite runs per commit on the protected branch and per landing.** On harness-maker that is
   about 10 minutes; a work-branch commit there takes 2 to 45 seconds.
-- **An editable install points at one checkout.** When a repository has more than one checkout, the gate
-  puts a small startup file on `PYTHONPATH` that points such an install (pip, poetry, setuptools) at the
-  checkout being tested. `python -I`, `-E` and `-S` skip it. setuptools' `editable_mode=strict` keeps its
-  links in a git-ignored folder, so a landing blocks until `lean-harness.setup` makes one. A check whose tool is CI-made runs on the
-  working tree instead of the staged files, except when a branch lands.
+- **An editable install points at one checkout.** When a repository has more than one checkout, the gate puts
+  a small startup file on `PYTHONPATH` that points such an install (pip, poetry, setuptools) at the checkout
+  being tested. `python -I`, `-E` and `-S` skip it. setuptools' `editable_mode=strict` keeps its links in a
+  git-ignored folder, so a landing blocks until `lean-harness.setup` makes one. A check whose tool is CI-made
+  runs on the working tree instead of the staged files, except when a branch lands.
 - **A landing is checked in a fresh checkout**, so it has no git-ignored files and builds its own
   environment (`uv run` from its cache, `npm ci`). A git-ignored file that the tests need has to be made
   by `lean-harness.setup`.

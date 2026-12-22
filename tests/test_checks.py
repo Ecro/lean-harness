@@ -177,13 +177,41 @@ def test_a_lint_error_already_at_head_does_not_block(repo: Path, tmp_path: Path)
     p = _commit(repo, env, "b.txt")
     assert p.returncode == 0, p.stderr
     assert "also fails at HEAD" in p.stderr
-    # HEAD's result was recorded, so the next commit reads it instead of checking HEAD out.
+    # HEAD's failure is recorded, but the next commit does not rely on it: see the next test.
     head = [r for r in _records(repo) if not r["full"]]
     assert head and head[0]["failed"] == {"ruff check .": True}
     p = _commit(repo, env, "c.txt")
     assert p.returncode == 0, p.stderr
     log = (repo / ".git" / "lean-harness.log").read_text().splitlines()
-    assert sum(json.loads(x).get("step") == "head" for x in log) == 1
+    assert sum(json.loads(x).get("step") == "head" for x in log) == 2
+
+
+def test_a_failure_recorded_in_a_broken_environment_excuses_nothing_later(
+    repo: Path, tmp_path: Path
+) -> None:
+    library, check = tmp_path / "library", tmp_path / "check.sh"
+    check.write_text(f"test -e {library} && ruff check .\n")
+    env = _gate(repo, tmp_path, f"sh {check}")
+    p = _commit(repo, env, "a.txt")
+    assert p.returncode == 0 and "also fails at HEAD" in p.stderr
+    library.touch()
+    p = _commit(repo, env, "lint-error")
+    assert p.returncode != 0 and "passes at HEAD and fails now" in p.stderr
+
+
+def test_a_checkout_of_head_that_cannot_build_excuses_nothing(repo: Path, tmp_path: Path) -> None:
+    (repo / ".gitignore").write_text("dist\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore")
+    (repo / "dist").touch()
+    check = tmp_path / "check.sh"
+    check.write_text(
+        "test -e dist || { echo error: failed to run custom build command; exit 101; }\nruff check .\n"
+    )
+    env = _gate(repo, tmp_path, f"sh {check}")
+    p = _commit(repo, env, "lint-error")
+    assert p.returncode != 0 and "could not run in the checkout of HEAD" in p.stderr
+    assert "lean-harness.setup" in p.stderr
 
 
 def test_land_merges_a_worktree_branch_through_the_full_checks(repo: Path, tmp_path: Path) -> None:

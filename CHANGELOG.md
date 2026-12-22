@@ -33,6 +33,10 @@ measured with harness-eval: the rules change by one command name. Tried on copie
 - Rust code that does not compile blocks the full checks, also when `HEAD` does not compile either.
 - A CI command that holds `${{ }}` anywhere is listed by `init` as not run. It used to fail at `HEAD` too,
   and so guarded nothing.
+- A lint or type check that failed at `HEAD` as a whole is run there again each time it fails, instead of
+  being excused by the record. **A project whose lint always fails pays that run on each commit.**
+- A landing blocks when the merged branch has lost tests that the protected branch has, and does not
+  replace a git-ignored file in the main checkout.
 - `init` also lists build steps, which the gate does not run.
 
 ### Fixed
@@ -42,6 +46,7 @@ measured with harness-eval: the rules change by one command name. Tried on copie
 - With a shared `CARGO_TARGET_DIR`, a broken commit passed on the second try, because cargo reused the build
   of `HEAD`.
 - Merging the main branch into a work branch was blocked by a test that already failed on the main branch.
+- A check that failed once because a library or tool was missing stayed switched off after it was there.
 - Output that is not UTF-8 stopped the hook with an error.
 - A stopped or killed run left its temporary checkout behind.
 

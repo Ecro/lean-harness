@@ -247,6 +247,10 @@ def test_switching_off_a_group_is_not_made_up_for_by_new_tests(
     more = "".join(f"it('more {n}', () => {{}})\n" for n in range(5))
     rc, err = _commit(repo, {"web/a.test.ts": JS.replace(old, new) + more})
     assert rc == 1 and "web/a.test.ts: a group of tests is switched off, or all but one" in err
+    rc, err = _commit(
+        repo, {"web/a.test.ts": JS + "describe.skip('new', () => { it('x', () => {}) })\n"}
+    )
+    assert rc == 0, err  # nothing that ran at HEAD is off
     new_file = "describe.skip('later', () => { it('x', () => {}) })\n"
     assert _commit(repo, {"web/a.test.ts": JS, "web/new.test.ts": new_file})[0] == 0
 

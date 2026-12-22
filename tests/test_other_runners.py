@@ -23,7 +23,8 @@ needs_cargo = pytest.mark.skipif(not shutil.which("cargo"), reason="cargo is not
 # In its test files `pass <name>` and `fail <name>` are the tests; `crash` ends the run without a
 # report, `unhandled` is an error outside any test, `flaky` fails the first time only, `shifty` fails
 # the first time and is an unhandled error after that, `shifty2` the other way round, and `place` fails
-# under a name that holds the path of the checkout.
+# under a name that holds the path of the checkout. As in the real one, a run that collects no file (those
+# in e2e/ are not vitest's) writes no report.
 FAKE_VITEST = """#!{python}
 import os, sys
 from pathlib import Path
@@ -32,7 +33,7 @@ args = sys.argv[1:]
 with open({log!r}, "a") as f:
     f.write(" ".join(a for a in args if "outputFile" not in a) + " CI=" + os.environ.get("CI", "") + "\\n")
 words = [a for a in args if not a.startswith("-") and a != "run"]
-files = [p for p in sorted(Path(".").rglob("*.test.ts")) if not words or any(w in str(p) for w in words)]
+files = [p for p in sorted(Path(".").rglob("*.test.ts")) if p.parts[0] != "e2e" and (not words or any(w in str(p) for w in words))]
 cases, failed, unhandled = [], 0, False
 for path in files:
     for line in path.read_text().splitlines():
@@ -56,8 +57,9 @@ for path in files:
             cases.append(f"<testcase classname={{quoteattr(str(path))}} name={{quoteattr(name)}}>{{body}}</testcase>")
 if unhandled:
     print("Unhandled Errors")
-if not files and "--passWithNoTests" not in args:
-    failed = 1
+if not files:
+    print("No test files found, exiting with code", int("--passWithNoTests" not in args))
+    sys.exit("--passWithNoTests" not in args)
 report = next(a.split("=", 1)[1] for a in args if a.startswith("--outputFile.junit="))
 Path(report).write_text("<testsuites><testsuite>" + "".join(cases) + "</testsuite></testsuites>")
 sys.exit(1 if failed or unhandled else 0)
@@ -162,6 +164,20 @@ def test_a_work_branch_commit_runs_the_vitest_files_it_changes(repo: Repo) -> No
     assert rc == 0, err
     before = repo.runs()
     assert repo.commit({"x.ts": "2\n"})[0] == 0 and repo.runs() == before  # no test file: no run
+
+
+def test_a_changed_file_that_vitest_does_not_collect_is_named_and_does_not_block(
+    repo: Repo,
+) -> None:
+    repo.base({"a.test.ts": "pass a\n"}, VITEST)
+    repo.git("checkout", "-q", "-b", "work")
+    said = "1 changed test file(s) are not among vitest's, so nothing ran them: e2e/x.test.ts"
+    rc, err = repo.commit({"e2e/x.test.ts": "one\n"})
+    assert rc == 0 and said in err
+    rc, err = repo.commit({"e2e/x.test.ts": "two\n", "a.test.ts": "pass a\npass b\n"})
+    assert rc == 0 and said in err
+    rc, err = repo.commit({"e2e/x.test.ts": "three\n", "a.test.ts": "fail a\n"})
+    assert rc == 1 and "a.test.ts::a" in err
 
 
 def test_a_renamed_vitest_file_keeps_its_old_failures(repo: Repo) -> None:
@@ -409,6 +425,22 @@ def test_a_cargo_regression_blocks_while_another_test_already_fails(repo: Repo) 
     assert rc == 0 and "also fail at HEAD: --test a::works" in err
 
 
+def test_a_killed_cargo_run_is_no_result(repo: Repo, tmp_path: Path) -> None:
+    """It printed the old failure before it was killed, and that is not all there is to see."""
+    cargo = tmp_path / "bin" / "cargo"
+    old = "failures:\n    old\n\ntest result: FAILED. 0 passed; 1 failed\n"
+    cargo.write_text(
+        f"#!/bin/sh\ncat <<'END'\n{old}error: test failed, to rerun pass `--test a`\nEND\n"
+        "test -e big && kill -9 $$\nexit 101\n"
+    )
+    cargo.chmod(0o755)
+    repo.base({"a.txt": "a\n"}, "cargo test")
+    rc, err = repo.commit({"b.txt": "b\n"})
+    assert rc == 0 and "also fail at HEAD: --test a::old" in err
+    rc, err = repo.commit({"big": "x\n"})
+    assert rc == 1 and "did not run to the end" in err
+
+
 @needs_cargo
 @pytest.mark.parametrize(
     "options", ["-q", "-- --test-threads=1", "-- --nocapture --test-threads=1"]
@@ -513,3 +545,36 @@ def test_one_command_per_test_runner_is_read_from_ci(repo: Repo) -> None:
         {"cmd": steps[3], "why": "not run: one vitest command runs"},
         {"cmd": steps[5], "why": "not run"},  # CI fills in the shard; here it would be an error
     ]
+
+
+def test_a_landing_blocks_when_a_merge_on_the_branch_lost_tests_of_main(repo: Repo) -> None:
+    """`git checkout --ours` in a conflict: no commit's own check compares the result with main."""
+    repo.base({"a.test.ts": "it('a')\n"}, "true")
+    repo.git("checkout", "-q", "-b", "work")
+    assert repo.commit({"a.test.ts": "it('a')\nit('mine')\n"})[0] == 0
+    repo.git("checkout", "-q", "main")
+    assert repo.commit({"a.test.ts": "it('a')\nit('x')\nit('y')\n"})[0] == 0
+    repo.git("checkout", "-q", "work")
+    assert repo.git("merge", "main", check=False).returncode == 1
+    repo.git("checkout", "--ours", "a.test.ts")
+    assert repo.commit({}, "merge")[0] == 0
+    p = repo.git("land", "--check", check=False)
+    assert p.returncode == 1 and "a.test.ts: 3 test(s) that run at HEAD, 2 now" in p.stderr
+    repo.git("commit", "-q", "--allow-empty", "-m", "agreed\n\nRemoves-test: a.test.ts::y")
+    p = repo.git("land", "--check", check=False)
+    assert p.returncode == 0, p.stderr
+
+
+def test_a_landing_does_not_overwrite_an_ignored_file(repo: Repo, tmp_path: Path) -> None:
+    repo.base({".gitignore": "out/\n"}, "true")
+    (repo.dir / "out").mkdir()
+    (repo.dir / "out" / "x").write_text("mine\n")
+    wt = tmp_path / "wt"
+    repo.git("worktree", "add", "-q", "-b", "work", str(wt))
+    (wt / "out").mkdir()
+    (wt / "out" / "x").write_text("theirs\n")
+    repo.git("add", "-f", "out/x", cwd=wt)
+    repo.git("commit", "-q", "-m", "x", cwd=wt)
+    p = repo.git("land", cwd=wt, check=False)
+    assert p.returncode == 1 and "could not take the merge" in p.stderr
+    assert (repo.dir / "out" / "x").read_text() == "mine\n"
