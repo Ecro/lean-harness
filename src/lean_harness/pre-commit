@@ -83,6 +83,7 @@ UV_VALUE = {"--group", "--only-group", "--no-group", "--extra", "--no-extra", "-
             "--refresh-package", "--reinstall-package", "--upgrade-package", "-P", "--resolution",
             "--prerelease", "--exclude-newer", "--python-platform", "--constraints", "--overrides"}
 ASSIGN = re.compile(r"^[A-Za-z_]\w*=")
+LEADING = re.compile(r"""(?:[A-Za-z_]\w*=(?:'[^']*'|"[^"]*"|[^\s'"])*\s+)*""")  # `A=b pytest`
 
 def name_of(word):
     """`.venv/bin/pytest` is pytest, and `ruff@0.6.9` is ruff."""
@@ -116,8 +117,10 @@ def tool(cmd):
         if re.fullmatch(r"python(3[.\d]*)?", t[i].rsplit("/", 1)[-1] if i < len(t) else "") \
                 and t[i + 1:i + 2] == ["-m"]:
             i, moved = i + 2, True
-    if i >= len(t) or any(c in a for a in t[:i] for c in "$`"):
-        return None, None  # `--python $V`: rebuilding the command would lose what the shell fills in
+    if i >= len(t) or any("${{" in a for a in t[:i]):  # CI fills it in before the shell sees it
+        return None, None
+    if name_of(t[i]) == "pytest" and any(c in a for a in t[:i] for c in "$`"):
+        return None, None  # `--python $V`: the gate rebuilds a pytest command, which would lose it
     head, verb = name_of(t[i]), (t[i + 1:i + 2] or [""])[0]
     if head == "ruff":
         return ("format" if verb == "format" else "lint"), i
@@ -186,7 +189,7 @@ def local(cmd):
     """CI runs a tool after installing it; here a uv project runs it through `uv run --frozen`."""
     if not os.path.exists(os.path.join(top, "uv.lock")):
         return cmd
-    before = re.match(r"""(?:[A-Za-z_]\w*=(?:'[^']*'|"[^"]*"|[^\s'"])*\s+)*""", cmd)[0]  # `A=b pytest`
+    before = LEADING.match(cmd)[0]
     cmd = cmd[len(before):]
     t = cmd.split()
     if t[:2] == ["uv", "run"]:
@@ -550,57 +553,51 @@ def block(why):
           file=sys.stderr)
     sys.exit(1)
 
-PROBE = """import json, os, sys
-found = [p for p in sys.path if p]
-for name, m in list(sys.modules.items()):
-    if name.startswith("__editable__"):  # setuptools maps each package instead of adding a path
-        found += [os.path.dirname(v) for v in getattr(m, "MAPPING", {}).values()]
-print(json.dumps([p for p in found if not (p + os.sep).startswith(sys.prefix + os.sep)]))"""
-probed = {}
+# Python runs this at startup, after the environment's .pth files. An editable install points at the
+# checkout it was made in (a path, or setuptools' MAPPING of packages), so a check in another checkout
+# would test that one's code. Point it at the same place in the checkout the check runs in.
+OWN_CODE = '''import os, sys
+from importlib.machinery import PathFinder
+from importlib.util import module_from_spec
+here, *others = os.environ.get("LEAN_HARNESS_CHECKOUTS", "").split(os.pathsep)
+def moved(path):
+    if not here or not isinstance(path, str):
+        return path
+    real = os.path.realpath(path) + os.sep
+    if real.startswith(os.path.realpath(sys.prefix) + os.sep) or "site-packages" in real:
+        return path
+    root = max((r for r in (here, *others) if real.startswith(r + os.sep)), key=len, default=here)
+    return path if root == here else os.path.normpath(here + real[len(root):])
+sys.path[:] = [moved(p) for p in sys.path if p != os.path.dirname(__file__)]
+for name, module in list(sys.modules.items()):
+    if name.startswith("__editable__"):
+        for table in (getattr(module, "MAPPING", {}), getattr(module, "NAMESPACES", {})):
+            for key, value in table.items():
+                table[key] = [moved(v) for v in value] if isinstance(value, list) else moved(value)
+spec = PathFinder.find_spec("sitecustomize", sys.path)  # the environment's own, which this one hides
+if spec and spec.loader:
+    spec.loader.exec_module(module_from_spec(spec))
+'''
 
-def imports_of(cwd, line):
-    """The folders outside its own environment that the Python behind a command imports from."""
-    try:
-        exe = next((a for a in shlex.split(line) if not ASSIGN.match(a)), "")
-    except ValueError:
-        return []
-    exe = shutil.which(os.path.join(cwd, exe) if "/" in exe else exe, path=env.get("PATH")) or ""
-    if exe not in probed:
-        python = exe if re.fullmatch(r"python[\d.]*", os.path.basename(exe)) else ""
-        if exe and not python:
-            with open(exe, "rb") as f:  # a script pip installed: `#!/venv/bin/python`
-                start = f.read(1024).decode("utf-8", "replace")
-            m = re.match(r"""#![^\n]*?(?:\n'''exec' ["']?)?(/[^\n"']*?python[\d.]*)(?=["'\s])""", start)
-            python = m[1] if m else ""
-            if "/env " in python:  # `#!/usr/bin/env python3`
-                python = python.split()[-1]
-            python = shutil.which(python, path=env.get("PATH")) or ""
-        p = subprocess.run([python, "-c", PROBE], cwd=common, env=env, capture_output=True,
-                           text=True) if python else None
-        probed[exe] = json.loads(p.stdout) if p and p.returncode == 0 else []
-    return probed[exe]
-
-def own_code_first(cwd, line):
-    """PYTHONPATH for a check in a temporary checkout. An environment with an editable install of
-    this project imports it from the checkout it was installed in, so the check would test that
-    code. Put the same folders of `cwd` before them."""
-    roots = [os.path.realpath(b.split("\n")[0].removeprefix("worktree ")) for b in
-             git("worktree", "list", "--porcelain", cwd=top).split("\n\n") if b.startswith("worktree ")]
-    here, mine = os.path.realpath(cwd), []
-    for folder in imports_of(cwd, line):
-        folder = os.path.realpath(folder)
-        root = max((r for r in roots if (folder + os.sep).startswith(r + os.sep)), key=len, default=here)
-        moved = os.path.normpath(os.path.join(here, os.path.relpath(folder, root)))
-        if root != here and os.path.isdir(moved):
-            mine.append(moved)
-    return os.pathsep.join(dict.fromkeys([*mine, *filter(None, [env.get("PYTHONPATH")])]))
+def own_code(cwd, line, e):
+    """The command, with `e` changed so that Python imports this project from `cwd`."""
+    here = os.path.realpath(cwd)
+    others = [r for r in (os.path.realpath(b.split("\n")[0].removeprefix("worktree ")) for b in git(
+        "worktree", "list", "--porcelain", cwd=top).split("\n\n") if b.startswith("worktree ")) if r != here]
+    if not others:
+        return line
+    site = os.path.join(common, "lean-harness-site")
+    os.makedirs(site, exist_ok=True)
+    with open(os.path.join(site, "sitecustomize.py"), "w") as f:
+        f.write(OWN_CODE)
+    e["LEAN_HARNESS_CHECKOUTS"] = os.pathsep.join([here, *others])
+    e["PYTHONPATH"] = os.pathsep.join(filter(None, [site, e.get("PYTHONPATH")]))
+    before = LEADING.match(line)[0]  # `PYTHONPATH=src pytest` would replace ours
+    return re.sub(r"(^|\s)PYTHONPATH=", lambda m: m[0] + shlex.quote(site + os.pathsep), before) + line[len(before):]
 
 def sh(cwd, line):
     e = dict(env, UV_PROJECT_ENVIRONMENT=os.path.join(cwd, ".venv"))
-    if LANDING or cwd != top:
-        e["PYTHONPATH"] = own_code_first(cwd, line)
-        if not e["PYTHONPATH"]:
-            del e["PYTHONPATH"]
+    line = own_code(cwd, line, e)
     return subprocess.run(["sh", "-c", line], cwd=cwd, env=e, capture_output=True, text=True)
 
 def pytest(cwd, cmd, step, ids=None):
@@ -879,7 +876,8 @@ def check_pytest(cmd, head):
     if not again:
         notes.append(f"{len(first)} flaky failure(s) passed on re-run")
         return set()
-    renamed = {new: old for status, old, new in changes() if status == "R"} if head_tree else {}
+    renamed = {new: old for status, old, new in changes()
+               if status == "R" and TEST_FILE.search(old)} if head_tree else {}
     if cmd in base and isinstance(base[cmd], list) and full:
         before = set(base[cmd])
     else:

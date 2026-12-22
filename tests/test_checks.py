@@ -511,7 +511,12 @@ def test_checks_of_one_kind_in_a_chain_stay_together(repo: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "command", ["uv run --python $V pytest", "uv run --python=${{matrix.python}} pytest"]
+    "command",
+    [
+        "uv run --python $V pytest",
+        "uv run --python=${{matrix.python}} pytest",
+        "uvx --python=${{matrix.python}} mypy .",
+    ],
 )
 def test_a_command_the_shell_fills_in_before_the_tool_is_shown_not_run(
     repo: Path, command: str
@@ -521,11 +526,18 @@ def test_a_command_the_shell_fills_in_before_the_tool_is_shown_not_run(
     assert got["unread"] == [{"cmd": command, "why": "not run"}]
 
 
+def test_a_variable_before_another_tool_leaves_it_a_check_on_every_commit(repo: Path) -> None:
+    """Only a pytest command is rebuilt; the others reach the shell as they are."""
+    git(repo, "config", "lean-harness.check", 'uv run --project "$PWD" ruff check .')
+    (got,) = checks(repo)["checks"]
+    assert (got["kind"], got["runs"]) == ("lint", "every commit")
+
+
 @pytest.mark.parametrize("first", ["#!/usr/bin/env python3", "#!/no/such/python", "#!/bin/sh"])
 def test_any_script_can_be_a_check_in_a_temporary_checkout(
     repo: Path, tmp_path: Path, first: str
 ) -> None:
-    """There the gate asks the Python behind a script what it imports; not every script has one."""
+    """The gate sets up Python for a check there; a check need not be Python, or even start."""
     env = _gate(repo, tmp_path, "mytool || true")
     (tmp_path / "bin" / "mytool").write_text(f"{first}\n")
     (tmp_path / "bin" / "mytool").chmod(0o755)

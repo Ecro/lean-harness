@@ -206,10 +206,86 @@ def test_land_tests_the_merge_not_the_editable_install_of_main(
     assert p.returncode == 0, p.stderr
 
 
-def test_a_staged_checkout_tests_its_own_code_with_an_editable_install(editable: Path) -> None:
+@pytest.mark.parametrize("prefix", ["", "PYTHONPATH=. ", "A='b c' PYTHONPATH='x y' "])
+def test_a_staged_checkout_tests_its_own_code_with_an_editable_install(
+    editable: Path, prefix: str
+) -> None:
+    check = git(editable, "config", "lean-harness.check").stdout.strip()
+    git(editable, "config", "lean-harness.check", prefix + check)
     (editable / "other.txt").write_text("another session's work\n")  # so a checkout is made
     (editable / "src" / "pk" / "__init__.py").write_text("VALUE = 2\n")
     git(editable, "add", "src")
     (editable / "src" / "pk" / "__init__.py").write_text("VALUE = 1\n")  # not staged
     p = git(editable, "commit", "-q", "-m", "break", check=False)
     assert p.returncode != 0 and "tests/test_pk.py::test_value" in p.stderr
+
+
+def test_a_clean_worktree_tests_its_own_code_with_an_editable_install(
+    editable: Path, tmp_path: Path
+) -> None:
+    wt = tmp_path / "wt"
+    git(editable, "worktree", "add", "-q", "-b", "work", str(wt))
+    test = (wt / "tests" / "test_pk.py").read_text() + "\n\ndef test_more():\n    pass\n"
+    write(wt, {"src/pk/__init__.py": "VALUE = 2\n", "tests/test_pk.py": test})
+    p = git(wt, "commit", "-q", "-m", "break", check=False)
+    assert p.returncode != 0 and "tests/test_pk.py::test_value" in p.stderr
+
+
+def test_a_file_that_was_no_test_file_has_no_old_failures(tmp_path: Path) -> None:
+    repo = make(tmp_path, {"wip_parser.py": OLD_FAILURE}, branch="work")
+    git(repo, "mv", "wip_parser.py", "test_parser.py")
+    p = git(repo, "commit", "-q", "-m", "a test now", check=False)
+    assert p.returncode != 0 and "test_parser.py::test_old" in p.stderr
+
+
+SITES = {
+    "a flat layout whose folder names hide standard modules": (
+        {"queue.py": "raise ImportError\n", "pk/__init__.py": ""},
+        "{main}",
+        "import pk, queue; print(pk.__file__, queue.__file__)",
+    ),
+    "a package whose folder has another name, in setuptools' map": (
+        {"lib/__init__.py": ""},
+        "import __editable___x; __editable___x.install()",
+        "import renamed; print(renamed.__file__)",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", SITES)
+def test_the_startup_file_moves_an_editable_install(tmp_path: Path, case: str) -> None:
+    """The gate's startup file, in an environment that also has one of its own."""
+    files, pth, code = SITES[case]
+    main, here = tmp_path / "main", tmp_path / "here"
+    for root in (main, here):
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+    venv = main / ".venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    site = next(venv.glob("lib/python*/site-packages"))
+    (site / "a.pth").write_text(pth.format(main=main) + "\n")
+    (site / "sitecustomize.py").write_text("print('own')\n")
+    finder = FINDER.replace('"pk"', '"renamed"').format(pk=main / "lib")
+    (site / "__editable___x.py").write_text(finder)
+    startup = HOOK.read_text().split("OWN_CODE = '''", 1)[1].split("'''", 1)[0]
+    write_to = tmp_path / "startup"
+    write_to.mkdir()
+    (write_to / "sitecustomize.py").write_text(startup)
+    p = subprocess.run(
+        [str(venv / "bin" / "python"), "-c", code],
+        cwd=tmp_path,
+        env={
+            **ENV,
+            "PYTHONPATH": str(write_to),
+            "LEAN_HARNESS_CHECKOUTS": os.pathsep.join([str(here), str(main)]),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert p.stderr == ""
+    own, found = p.stdout.splitlines()
+    assert own == "own"
+    assert str(main) not in found and str(here) in found
+    assert f"{here}/queue.py" not in found
